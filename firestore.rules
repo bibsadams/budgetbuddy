@@ -1,15 +1,179 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // WARNING: Permissive rules for debugging only. All users can read and write everything.
-    // NOTE: When hardening, prefer more specific rules like the ones below and remove the global allow.
-    match /{document=**} {
-      allow read, write: if true;
+
+    // Basic auth check
+    function isSignedIn() { return request.auth != null; }
+
+    // Owner check using the account document
+    function isOwnerAccount(account) {
+      return isSignedIn() && (
+        account.data.createdBy == request.auth.uid ||
+        (
+          account.data.createdByEmail != null &&
+          request.auth.token.email != null &&
+          account.data.createdByEmail == request.auth.token.email
+        ) ||
+        (
+          account.data.createdByEmailLower != null &&
+          request.auth.token.email != null &&
+          account.data.createdByEmailLower == lower(request.auth.token.email)
+        )
+      );
     }
 
-    // Example hardened rule to allow users to manage their own FCM tokens
-    // match /users/{uid}/tokens/{tokenId} {
-    //   allow read, write: if request.auth != null && request.auth.uid == uid;
-    // }
+    // Member check: allow either array membership OR a members/{uid} subdoc
+    function isMemberAccount(accountId, account) {
+      return isSignedIn() && (
+        (account.data.members != null && request.auth.uid in account.data.members)
+        || exists(/databases/$(database)/documents/accounts/$(accountId)/members/$(request.auth.uid))
+      );
+    }
+
+    // Aggregate access check when you already have the account doc
+    function canAccessAccount(accountId, account) {
+      return isOwnerAccount(account) || isMemberAccount(accountId, account);
+    }
+
+    // Helper for subcollections where only accountId is known
+    function canAccessById(accountId) {
+      return canAccessAccount(
+        accountId,
+        get(/databases/$(database)/documents/accounts/$(accountId))
+      );
+    }
+
+    // Validators (example domain checks; keep or refine as needed)
+    function validMoney(d) { return d.amount is number && d.amount >= 0 && d.amount < 100000000; }
+    function validDate(d) { return d.date is timestamp; }
+    function hasCategory(d) { return d.category is string && d.category.size() > 0 && d.category.size() <= 60; }
+    function hasSubcategory(d) { return !(d.subcategory is string) || d.subcategory.size() <= 80; }
+    function hasNote(d) { return !(d.note is string) || d.note.size() <= 300; }
+    function validReceipt(d) { return !(d.receiptUid is string) || d.receiptUid.size() <= 80; }
+
+    // Bills validators
+    function billHasName(d) { return d.name is string && d.name.size() > 0 && d.name.size() <= 80; }
+    function billValidDueDate(d) { return d.dueDate is timestamp; }
+    function billValidTime(d) { return !(d.time is string) || (d.time.size() == 5 && d.time.matches('^[0-2][0-9]:[0-5][0-9]$')); }
+    function billValidRepeat(d) { return !(d.repeat is string) || d.repeat in ['None','Daily','Weekly','Monthly','Yearly']; }
+
+    // ACCOUNTS ROOT
+    match /accounts/{accountId} {
+      // Existence check (e.g., Join flow validates the code)
+      allow get: if isSignedIn();
+
+      // Full read (get + list/query) for owners and members
+      allow read: if canAccessAccount(accountId, resource);
+
+      // Any signed-in user can create a new account they will own
+      // Enforce createdBy matches caller
+      allow create: if isSignedIn() && request.resource.data.createdBy == request.auth.uid;
+
+      // Only owner can update/delete the account doc
+      allow update, delete: if isOwnerAccount(resource);
+
+      // MEMBERS SUBCOLLECTION
+      match /members/{uid} {
+        // Read allowed for account readers OR the user reading their own member doc
+        allow read: if canAccessById(accountId) || (isSignedIn() && uid == request.auth.uid);
+
+        // Allow a user to create/update their own member doc (bootstrap membership)
+        // Also allow the account owner to create/update any member subdoc to backfill metadata
+        allow create, update: if isSignedIn() && (
+          uid == request.auth.uid ||
+          isOwnerAccount(get(/databases/$(database)/documents/accounts/$(accountId)))
+        );
+
+        // No deletes via client
+        allow delete: if false;
+      }
+
+      // JOIN REQUESTS scoped under the account
+      match /joinRequests/{uid} {
+        // User can create/get their own join request
+        allow create: if isSignedIn() && uid == request.auth.uid;
+        allow get:    if isSignedIn() && uid == request.auth.uid;
+
+        // Owner can list and approve/deny
+        allow list, update, delete:
+          if isOwnerAccount(get(/databases/$(database)/documents/accounts/$(accountId)));
+      }
+
+      // CUSTOM TABS and their RECORDS
+      match /customTabs/{tabId} {
+        allow read:
+          if canAccessById(accountId)
+             || (isSignedIn() && resource.data.createdBy == request.auth.uid);
+
+        allow create:
+          if canAccessById(accountId)
+             || (isSignedIn() && request.resource.data.createdBy == request.auth.uid);
+
+        allow update, delete:
+          if canAccessById(accountId)
+             || (isSignedIn() && resource.data.createdBy == request.auth.uid);
+
+        match /records/{recordId} {
+          allow read:
+            if canAccessById(accountId)
+               || (isSignedIn() && resource.data.createdBy == request.auth.uid);
+
+          allow create:
+            if canAccessById(accountId)
+               || (isSignedIn() && request.resource.data.createdBy == request.auth.uid);
+
+          allow update, delete:
+            if canAccessById(accountId)
+               || (isSignedIn() && resource.data.createdBy == request.auth.uid);
+        }
+      }
+
+      // OTHER ACCOUNT-LEVEL DATA COLLECTIONS (expenses, savings, bills, meta, etc.)
+      match /{collName}/{docId} {
+        // Gate everything on account access (owner or member)
+        allow read, create, update, delete: if canAccessById(accountId);
+      }
+    }
+
+    // USERS: identity profiles and subcollections
+    match /users/{uid} {
+      // The signed-in user can create/read/update their own profile
+      allow create, read, update: if isSignedIn() && request.auth.uid == uid;
+
+      // Device tokens for FCM
+      match /tokens/{tokenId} {
+        allow read, write: if isSignedIn() && request.auth.uid == uid;
+      }
+
+      // Client-side inbox (owner reads/writes own messages)
+      match /inbox/{docId} {
+        allow read, write: if isSignedIn() && request.auth.uid == uid;
+      }
+    }
+
+    // Mapping from emailLower -> userDocId
+    match /userEmails/{emailLower} {
+      // Signed-in users may read (tighten if you wish)
+      allow read: if isSignedIn();
+      // Caller may create/update a mapping that points to themselves
+      allow create, update: if isSignedIn() && request.resource.data.userDocId == request.auth.uid;
+    }
+
+    // Per-user preferences
+    match /userPrefs/{uid} {
+      allow read, write: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // GLOBAL JOIN REQUESTS (optional)
+    match /joinRequests/{docId} {
+      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow read, update, delete: if false;
+    }
+
+    // MAIL (extensions/triggers)
+    match /mail/{document=**} {
+      allow create: if isSignedIn();
+      allow read, update, delete: if false;
+    }
   }
 }

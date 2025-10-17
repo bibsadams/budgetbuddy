@@ -846,6 +846,7 @@ class _CustomTabPageHostState extends State<CustomTabPageHost> {
         ),
       ),
       floatingActionButton: FloatingActionButton.extended(
+        heroTag: 'custom-tab-fab-${widget.tabId}',
         onPressed: _addNewRecord,
         icon: const Icon(Icons.add),
         label: const Text('New'),

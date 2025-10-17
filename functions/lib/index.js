@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.sendTestPush = exports.onAccountMembersChanged = exports.onJoinRequestRePending = exports.onJoinRequestApproved = exports.onGlobalJoinRequestCreated = exports.onJoinRequestCreated = void 0;
+exports.backfillMemberProfile = exports.sendTestPush = exports.onAccountMembersChanged = exports.onJoinRequestRePending = exports.onJoinRequestApproved = exports.onGlobalJoinRequestCreated = exports.onJoinRequestCreated = void 0;
 const functions = require("firebase-functions/v1");
 const admin = require("firebase-admin");
 admin.initializeApp();
@@ -231,5 +231,37 @@ exports.sendTestPush = functions.https.onCall(async (data, context) => {
     const body = data?.body || 'This is a test push from BudgetBuddy.';
     await notifyUserTokens(uid, title, body, { accountId: data?.accountId || '' });
     return { ok: true };
+});
+// Backfill: when a member doc is created/updated without metadata, copy from users/{uid}
+exports.backfillMemberProfile = functions.firestore
+    .document('accounts/{accountId}/members/{uid}')
+    .onWrite(async (change, ctx) => {
+    const after = change.after;
+    if (!after.exists)
+        return; // deleted
+    const data = after.data();
+    const uid = ctx.params.uid || '';
+    // Only write when missing to avoid loops/noise
+    const needsEmail = !data?.email || typeof data.email !== 'string' || !data.email.length;
+    const needsName = !data?.displayName || typeof data.displayName !== 'string' || !data.displayName.length;
+    if (!needsEmail && !needsName)
+        return;
+    try {
+        const userSnap = await db.doc(`users/${uid}`).get();
+        if (!userSnap.exists)
+            return;
+        const u = userSnap.data();
+        const update = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+        if (needsEmail && u?.email)
+            update.email = u.email;
+        if (needsName && u?.displayName)
+            update.displayName = u.displayName;
+        if (Object.keys(update).length > 1) {
+            await after.ref.set(update, { merge: true });
+        }
+    }
+    catch (e) {
+        console.warn('backfillMemberProfile failed', e);
+    }
 });
 //# sourceMappingURL=index.js.map

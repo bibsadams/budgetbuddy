@@ -30,27 +30,34 @@ class InboxService {
         .where('acknowledged', isEqualTo: false)
         .orderBy('createdAt', descending: false)
         .snapshots()
-        .listen((qs) async {
-          for (final change in qs.docChanges) {
-            // Handle both added and modified to cover serverTimestamp updates
-            if (change.type != DocumentChangeType.added &&
-                change.type != DocumentChangeType.modified)
-              continue;
-            final data = change.doc.data() ?? {};
-            final title = (data['title'] as String?) ?? 'Notification';
-            final body = (data['body'] as String?) ?? '';
-            // Use doc id to avoid notification id collisions on similar messages
-            final id = (title + body + change.doc.id).hashCode & 0x7fffffff;
-            await NotificationService().showNow(id, title: title, body: body);
-            // Mark acknowledged to avoid repeats
-            try {
-              await change.doc.reference.set({
-                'acknowledged': true,
-                'acknowledgedAt': FieldValue.serverTimestamp(),
-              }, SetOptions(merge: true));
-            } catch (_) {}
-          }
-        });
+        .listen(
+          (qs) async {
+            for (final change in qs.docChanges) {
+              // Handle both added and modified to cover serverTimestamp updates
+              if (change.type != DocumentChangeType.added &&
+                  change.type != DocumentChangeType.modified)
+                continue;
+              final data = change.doc.data() ?? {};
+              final title = (data['title'] as String?) ?? 'Notification';
+              final body = (data['body'] as String?) ?? '';
+              // Use doc id to avoid notification id collisions on similar messages
+              final id = (title + body + change.doc.id).hashCode & 0x7fffffff;
+              await NotificationService().showNow(id, title: title, body: body);
+              // Mark acknowledged to avoid repeats
+              try {
+                await change.doc.reference.set({
+                  'acknowledged': true,
+                  'acknowledgedAt': FieldValue.serverTimestamp(),
+                }, SetOptions(merge: true));
+              } catch (_) {}
+            }
+          },
+          onError: (e, st) {
+            // Suppress crashes due to permission issues; the app may lack
+            // rights to read users/{uid}/inbox under current rules/App Check.
+            // We can retry when permissions change.
+          },
+        );
   }
 
   Future<void> stop() async {

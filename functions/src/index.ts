@@ -274,3 +274,31 @@ export const sendTestPush = functions.https.onCall(async (data, context) => {
   await notifyUserTokens(uid, title, body, { accountId: data?.accountId || '' });
   return { ok: true };
 });
+
+// Backfill: when a member doc is created/updated without metadata, copy from users/{uid}
+export const backfillMemberProfile = functions.firestore
+  .document('accounts/{accountId}/members/{uid}')
+  .onWrite(async (change, ctx) => {
+    const after = change.after;
+    if (!after.exists) return; // deleted
+    const data = after.data() as any;
+    const uid = (ctx.params.uid as string) || '';
+    // Only write when missing to avoid loops/noise
+    const needsEmail = !data?.email || typeof data.email !== 'string' || !data.email.length;
+    const needsName = !data?.displayName || typeof data.displayName !== 'string' || !data.displayName.length;
+    if (!needsEmail && !needsName) return;
+
+    try {
+      const userSnap = await db.doc(`users/${uid}`).get();
+      if (!userSnap.exists) return;
+      const u = userSnap.data() as any;
+      const update: Record<string, any> = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+      if (needsEmail && u?.email) update.email = u.email;
+      if (needsName && u?.displayName) update.displayName = u.displayName;
+      if (Object.keys(update).length > 1) {
+        await after.ref.set(update, { merge: true });
+      }
+    } catch (e) {
+      console.warn('backfillMemberProfile failed', e);
+    }
+  });

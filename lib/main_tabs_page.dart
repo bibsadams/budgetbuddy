@@ -26,6 +26,7 @@ import 'join_requests_page.dart';
 import 'widgets/app_gradient_background.dart';
 import 'features/categories/categories_manager_page.dart';
 import 'services/notification_service.dart';
+import 'services/user_prefs_service.dart';
 
 class MainTabsPage extends StatefulWidget {
   final String accountId;
@@ -80,6 +81,8 @@ class _MainTabsPageState extends State<MainTabsPage> {
   // Multi-account
   List<String> _linkedAccounts = const [];
   Map<String, String> _accountAliases = const {};
+  // Local-only hidden accounts (removed from device by user in Manage Accounts)
+  Set<String> _hiddenAccounts = <String>{};
   // One-time migration flags
   bool _billsMigrated = false; // per-account flag read from Hive
   // Debounced autosave on global taps
@@ -117,10 +120,14 @@ class _MainTabsPageState extends State<MainTabsPage> {
         set.addAll(dev.whereType<String>());
       }
     } catch (_) {}
+    // Intentionally avoid any list queries here to keep UI resilient under
+    // strict rules/App Check; only use known ids and doc.get() later.
     // Ensure current active account is present
     if (widget.accountId.isNotEmpty) set.add(widget.accountId);
-    final list = set.toList()..sort();
-    return list;
+    // Respect local removals: subtract hidden accounts from the union
+    set.removeAll(_hiddenAccounts);
+    // Leave accessibility filtering to the switch dialog which performs a doc get()
+    return set.toList()..sort();
   }
 
   @override
@@ -482,11 +489,13 @@ class _MainTabsPageState extends State<MainTabsPage> {
     // Load linked accounts list from Hive for account switcher
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return; // guarded by login flow
+    final email = user.email ?? '';
     // uid available from FirebaseAuth.instance.currentUser; no local field needed
     // Use per-user keys with migration from legacy globals
     final uid = user.uid;
     final linkedKey = 'linkedAccounts_$uid';
     final aliasesKey = 'accountAliases_$uid';
+    final hiddenKey = 'hiddenAccounts_$uid';
     final laUser = box.get(linkedKey);
     if (laUser is List && laUser.isNotEmpty) {
       _linkedAccounts = laUser.whereType<String>().toList();
@@ -528,6 +537,25 @@ class _MainTabsPageState extends State<MainTabsPage> {
         box.put(aliasesKey, _accountAliases);
       }
     }
+    // Load hidden accounts set (local-only removals)
+    final hiddenVal = box.get(hiddenKey);
+    if (hiddenVal is List && hiddenVal.isNotEmpty) {
+      _hiddenAccounts = {...hiddenVal.whereType<String>()};
+    } else {
+      _hiddenAccounts = <String>{};
+    }
+    // Merge in cloud-stored hidden accounts so removals persist across reinstalls
+    UserPrefsService.getHiddenAccounts().then((cloudHidden) {
+      if (cloudHidden.isNotEmpty) {
+        final merged = {..._hiddenAccounts, ...cloudHidden};
+        if (merged.length != _hiddenAccounts.length) {
+          _hiddenAccounts = merged;
+          // Persist merged set locally for fast reuse
+          box.put(hiddenKey, _hiddenAccounts.toList());
+          if (mounted) setState(() {});
+        }
+      }
+    });
     _repo = SharedAccountRepository(accountId: widget.accountId, uid: user.uid);
     _expenses$ = _repo!.expensesStream();
     _savings$ = _repo!.savingsStream();
@@ -2232,11 +2260,14 @@ class _MainTabsPageState extends State<MainTabsPage> {
             try {
               await AuthService().signOut();
               if (!mounted) return;
-              // After sign out, clear to root and let MyApp's auth listener show LoginPage
-              Navigator.of(
-                context,
-                rootNavigator: true,
-              ).popUntil((route) => route.isFirst);
+              // Let the global auth listener handle navigation to LoginPage.
+              // Just close the current panel/sheet if open to avoid a blank screen.
+              debugPrint(
+                'BB logout: signOut complete, awaiting auth listener navigation',
+              );
+              if (Navigator.of(context).canPop()) {
+                Navigator.of(context).pop();
+              }
             } catch (e) {
               if (!mounted) return;
               ScaffoldMessenger.of(
@@ -2587,10 +2618,51 @@ class _MainTabsPageState extends State<MainTabsPage> {
   }
 
   void _showAccountSwitcher(BuildContext context) async {
-    // final cs = Theme.of(context).colorScheme; // no longer needed (icon removed)
-    final list = _aggregateAccountsForUi(_linkedAccounts);
+    // Aggregate accounts available to the user (minus hidden)
+    var list = _aggregateAccountsForUi(_linkedAccounts);
+    final user = FirebaseAuth.instance.currentUser;
+    final box = Hive.box('budgetBox');
+    String? localPersonal;
+    if (user != null) {
+      try {
+        localPersonal = box.get('personalAccountNumber_${user.uid}') as String?;
+      } catch (_) {}
+    }
+    // Load aliases similar to Manage Accounts
+    Map<String, String> aliases = {};
+    try {
+      final uid = user?.uid;
+      final aliasesKey = uid != null
+          ? 'accountAliases_${uid}'
+          : 'accountAliases';
+      final alUser = box.get(aliasesKey);
+      if (alUser is Map && alUser.isNotEmpty) {
+        aliases = Map<String, String>.from(
+          alUser.map((k, v) => MapEntry(k.toString(), v.toString())),
+        );
+      } else {
+        final alLegacy = box.get('accountAliases');
+        if (alLegacy is Map && alLegacy.isNotEmpty) {
+          aliases = Map<String, String>.from(
+            alLegacy.map((k, v) => MapEntry(k.toString(), v.toString())),
+          );
+        }
+      }
+    } catch (_) {}
+    // Ensure personal account number is included as a candidate (even if not yet accessible).
+    if (localPersonal != null &&
+        localPersonal.isNotEmpty &&
+        !list.contains(localPersonal)) {
+      list = {...list, localPersonal}.toList();
+    }
+    final email = user?.email ?? '';
+    debugPrint(
+      'Switch: aggregated list=${list.toList()} active=${widget.accountId} uid=${user?.uid} email=$email localPersonal=${localPersonal ?? ''}',
+    );
+
     // Prefetch owner emails (Gmails) for display
     final Map<String, String> emailMap = {};
+    final Set<String> existingIds = <String>{};
     try {
       final futures = list.map((id) async {
         try {
@@ -2599,10 +2671,12 @@ class _MainTabsPageState extends State<MainTabsPage> {
               .doc(id)
               .get();
           final data = snap.data();
-          String email =
+          if (snap.exists) {
+            existingIds.add(id);
+          }
+          String ownerEmail =
               (data != null ? (data['createdByEmail'] as String?) : null) ?? '';
-          // Optional: if missing, attempt to read creator's member profile email
-          if (email.isEmpty) {
+          if (ownerEmail.isEmpty) {
             final createdBy = data != null
                 ? (data['createdBy'] as String?)
                 : null;
@@ -2616,16 +2690,19 @@ class _MainTabsPageState extends State<MainTabsPage> {
                     .get();
                 final md = mem.data();
                 final mEmail = md != null ? (md['email'] as String?) : null;
-                if (mEmail != null && mEmail.isNotEmpty) email = mEmail;
+                if (mEmail != null && mEmail.isNotEmpty) ownerEmail = mEmail;
               } catch (_) {}
             }
           }
-          emailMap[id] = email;
+          emailMap[id] = ownerEmail;
         } catch (_) {
           emailMap[id] = '';
         }
       }).toList();
       await Future.wait(futures);
+      // Only keep IDs that actually exist in Firestore to avoid phantom device-known entries.
+      // Deduplicate and keep a stable order by converting to Set then back to List
+      list = list.where((id) => existingIds.contains(id)).toSet().toList();
     } catch (_) {}
 
     final selected = await showDialog<String>(
@@ -2640,15 +2717,25 @@ class _MainTabsPageState extends State<MainTabsPage> {
             itemBuilder: (c, i) {
               final id = list[i];
               final isActive = id == widget.accountId;
+              final alias = (aliases[id] ?? '').toString();
+              String subtitleText = '';
+              if (alias.isNotEmpty) {
+                subtitleText = id;
+              } else if ((emailMap[id] ?? '').isNotEmpty) {
+                subtitleText = emailMap[id]!;
+              }
               return ListTile(
-                title: Text(id),
-                subtitle: (emailMap[id] != null && emailMap[id]!.isNotEmpty)
-                    ? Text(emailMap[id]!)
-                    : null,
+                title: Text(alias.isNotEmpty ? alias : id),
+                subtitle: subtitleText.isNotEmpty ? Text(subtitleText) : null,
                 trailing: isActive
                     ? const Icon(Icons.check_circle, color: Colors.green)
                     : null,
-                onTap: () => Navigator.of(ctx).pop(id),
+                onTap: () {
+                  debugPrint(
+                    'Switch: tapped id=$id (wasActive=$isActive) uid=${user?.uid} email=$email',
+                  );
+                  Navigator.of(ctx).pop(id);
+                },
               );
             },
           ),
@@ -2661,7 +2748,12 @@ class _MainTabsPageState extends State<MainTabsPage> {
         ],
       ),
     );
-    if (selected != null && selected != widget.accountId) {
+    if (selected != null &&
+        selected.isNotEmpty &&
+        selected != widget.accountId) {
+      debugPrint(
+        'Switch: committing change active=${widget.accountId} -> $selected uid=${user?.uid} email=$email',
+      );
       _openAccount(selected);
     }
   }
@@ -2738,11 +2830,17 @@ class _MainTabsPageState extends State<MainTabsPage> {
                         final members = List<String>.from(acc['members'] ?? []);
                         final myUid = user.uid;
                         if (members.contains(myUid)) {
-                          final setList = {..._linkedAccounts};
-                          setList.add(id);
+                          final setList = {..._linkedAccounts}..add(id);
                           final arr = setList.toList();
                           final linkedKey = 'linkedAccounts_${user.uid}';
                           box.put(linkedKey, arr);
+                          // Un-hide if previously removed locally
+                          final hiddenKey = 'hiddenAccounts_${user.uid}';
+                          final hv = box.get(hiddenKey);
+                          final hset = <String>{
+                            if (hv is List) ...hv.whereType<String>(),
+                          }..remove(id);
+                          box.put(hiddenKey, hset.toList());
                           if (mounted) {
                             setState(() => _linkedAccounts = arr);
                           }
@@ -2782,11 +2880,17 @@ class _MainTabsPageState extends State<MainTabsPage> {
                                   displayName: user.displayName,
                                   email: user.email,
                                 );
-                                final setList = {..._linkedAccounts};
-                                setList.add(id);
+                                final setList = {..._linkedAccounts}..add(id);
                                 final arr = setList.toList();
                                 final linkedKey = 'linkedAccounts_${user.uid}';
                                 box.put(linkedKey, arr);
+                                // Un-hide if previously removed locally
+                                final hiddenKey = 'hiddenAccounts_${user.uid}';
+                                final hv = box.get(hiddenKey);
+                                final hset = <String>{
+                                  if (hv is List) ...hv.whereType<String>(),
+                                }..remove(id);
+                                box.put(hiddenKey, hset.toList());
                                 if (mounted) {
                                   setState(() => _linkedAccounts = arr);
                                 }
@@ -4817,7 +4921,6 @@ class _EnsureAndOpen extends StatefulWidget {
 
 class _EnsureAndOpenState extends State<_EnsureAndOpen> {
   bool _ready = false;
-  String? _ensureError;
 
   @override
   void initState() {
@@ -4833,14 +4936,57 @@ class _EnsureAndOpenState extends State<_EnsureAndOpen> {
           accountId: widget.accountId,
           uid: user.uid,
         );
-        await repo.ensureMembership(
-          displayName: user.displayName,
-          email: user.email,
+        // If the user is opening their personal account id and it's missing,
+        // DO NOT create it here. Creation must be an explicit action elsewhere.
+        bool isPersonal = false;
+        try {
+          final box = Hive.box('budgetBox');
+          final personalKey = 'personalAccountNumber_${user.uid}';
+          final localPersonal = (box.get(personalKey) as String?) ?? '';
+          debugPrint(
+            'Ensure[Open]: accountId=${widget.accountId} localPersonal=$localPersonal',
+          );
+          if (localPersonal.isNotEmpty && localPersonal == widget.accountId) {
+            isPersonal = true;
+          } else {
+            try {
+              final u = await FirebaseFirestore.instance
+                  .collection('users')
+                  .doc(user.uid)
+                  .get();
+              final accNum = ((u.data()?['accountNumber']) ?? '').toString();
+              debugPrint('Ensure[Open]: userDoc.accountNumber=$accNum');
+              if (accNum.isNotEmpty && accNum == widget.accountId) {
+                isPersonal = true;
+              }
+            } catch (_) {}
+          }
+        } catch (_) {}
+        // Do NOT auto-create a personal account doc here to avoid duplicates.
+        // Only ensure membership if the account exists; creation is an explicit user action.
+        Map<String, dynamic>? exists;
+        try {
+          exists = await repo.getAccountOnce();
+        } catch (_) {}
+        debugPrint(
+          'Ensure[Open]: exists? ${exists != null} isPersonal=$isPersonal',
         );
+        if (exists != null) {
+          try {
+            await repo.ensureMembership(
+              displayName: user.displayName,
+              email: user.email,
+            );
+          } catch (_) {
+            // Do not block opening on membership write errors; proceed read-only.
+          }
+        } else {
+          // If doc truly doesn't exist, proceed anyway; UI will show empty until created.
+        }
       } catch (e, st) {
-        _ensureError = 'Cloud join failed: $e';
+        // Do not block opening on ensure errors; proceed to UI.
         // ignore: avoid_print
-        print(_ensureError);
+        print('Ensure[Open] non-blocking error: $e');
         // ignore: avoid_print
         print(st);
       }
@@ -4853,6 +4999,7 @@ class _EnsureAndOpenState extends State<_EnsureAndOpen> {
     if (!_ready) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
+    // Never block UI after switching; even if ensure had issues, open the tabs.
     return MainTabsPage(accountId: widget.accountId);
   }
 }

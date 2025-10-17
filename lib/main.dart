@@ -20,6 +20,7 @@ import 'services/notification_service.dart';
 import 'services/push_messaging_service.dart';
 import 'services/inbox_service.dart';
 import 'services/join_request_watcher.dart';
+import 'services/user_prefs_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -61,16 +62,228 @@ class _MyAppState extends State<MyApp> {
     final uid = user?.uid;
     if (uid == null) return; // defensive
     final email = (user?.email ?? '').toString();
+    final emailLowerForCompare = email.toLowerCase();
+    final displayName = (user?.displayName ?? '').toString();
+    final photoURL = (user?.photoURL ?? '').toString();
+    debugPrint('BB sign-in: uid=$uid email=$email');
     final linkedKey = 'linkedAccounts_$uid';
     final activeKey = 'accountId_$uid';
+    final hiddenKey = 'hiddenAccounts_$uid';
     final userDocIdKey = 'userDocId_$uid';
     String? active = box.get(activeKey) as String?;
+    // Treat empty string as null so selection logic can run
+    if (active != null && active.trim().isEmpty) {
+      active = null;
+    }
+    // Early validation: if a previous active exists but is no longer accessible or doesn't exist, clear it
+    if (active != null) {
+      try {
+        final snap = await FirebaseFirestore.instance
+            .collection('accounts')
+            .doc(active)
+            .get();
+        bool keep = false;
+        if (snap.exists) {
+          final data = snap.data();
+          final createdBy =
+              ((data ?? const <String, dynamic>{})['createdBy'] ?? '')
+                  .toString();
+          final createdByEmail =
+              ((data ?? const <String, dynamic>{})['createdByEmail'] ?? '')
+                  .toString();
+          final members =
+              ((data ?? const <String, dynamic>{})['members'] as List?)
+                  ?.whereType<dynamic>()
+                  .map((e) => e.toString())
+                  .toList() ??
+              const <String>[];
+          keep =
+              (createdBy.isNotEmpty && createdBy == uid) ||
+              (createdByEmail.isNotEmpty &&
+                  createdByEmail.toLowerCase() == emailLowerForCompare) ||
+              members.contains(uid);
+        }
+        if (!keep) {
+          await box.delete(activeKey);
+          active = null;
+          debugPrint('BB init: cleared stale/invalid active');
+        }
+      } catch (_) {
+        // On error, do not trust the stale value
+        await box.delete(activeKey);
+        active = null;
+      }
+    }
     List<String> savedAccounts = List<String>.from(box.get(linkedKey) ?? []);
+    // Load per-user hidden accounts (local-only removals)
+    final hiddenList = box.get(hiddenKey);
+    var hidden = <String>{
+      if (hiddenList is List) ...hiddenList.whereType<String>(),
+    };
+    // Merge in cloud-level hidden preferences so reinstalls are respected
+    try {
+      final cloudHidden = await UserPrefsService.getHiddenAccounts();
+      if (cloudHidden.isNotEmpty) {
+        hidden = {...hidden, ...cloudHidden};
+        await box.put(hiddenKey, hidden.toList());
+      }
+    } catch (_) {}
     // Per-user stable personal account number key/value
     final personalKey = 'personalAccountNumber_$uid';
+    // Early adoption/ensure: respect existing mapping if present to avoid creating duplicates.
+    // Behavior:
+    // - If userEmails/emailLower exists and points to another userDocId, DO NOT create users/<uid> or overwrite mapping.
+    // - If userEmails maps to uid (or doesn't exist), ensure users/<uid> exists/updated and set mapping to uid.
+    final emailKeyEarly = email.trim().toLowerCase();
+    bool ensuredUserEarly = false;
+    String ensuredAccountNumber = '';
+    // Try to adopt an existing account as personal to avoid creating a new one.
+    String existingPersonalCandidate = '';
+    try {
+      // Prefer ownership-by-email (legacy), then createdBy==uid
+      try {
+        final qEmail = await FirebaseFirestore.instance
+            .collection('accounts')
+            .where('createdByEmail', isEqualTo: email)
+            .limit(1)
+            .get();
+        if (qEmail.docs.isNotEmpty) {
+          existingPersonalCandidate = qEmail.docs.first.id;
+        }
+      } catch (_) {}
+      if (existingPersonalCandidate.isEmpty) {
+        try {
+          final qEmailLower = await FirebaseFirestore.instance
+              .collection('accounts')
+              .where('createdByEmailLower', isEqualTo: emailLowerForCompare)
+              .limit(1)
+              .get();
+          if (qEmailLower.docs.isNotEmpty) {
+            existingPersonalCandidate = qEmailLower.docs.first.id;
+          }
+        } catch (_) {}
+      }
+      if (existingPersonalCandidate.isEmpty) {
+        try {
+          final qUid = await FirebaseFirestore.instance
+              .collection('accounts')
+              .where('createdBy', isEqualTo: uid)
+              .limit(1)
+              .get();
+          if (qUid.docs.isNotEmpty) {
+            existingPersonalCandidate = qUid.docs.first.id;
+          }
+        } catch (_) {}
+      }
+      // Fallback: if user is a member of any account, adopt that as personal instead of generating
+      if (existingPersonalCandidate.isEmpty) {
+        try {
+          final qMember = await FirebaseFirestore.instance
+              .collection('accounts')
+              .where('members', arrayContains: uid)
+              .limit(1)
+              .get();
+          if (qMember.docs.isNotEmpty) {
+            existingPersonalCandidate = qMember.docs.first.id;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+
+    try {
+      await FirebaseFirestore.instance.runTransaction((tx) async {
+        final usersCol = FirebaseFirestore.instance.collection('users');
+        final userRef = usersCol.doc(uid);
+        final mapRef = FirebaseFirestore.instance
+            .collection('userEmails')
+            .doc(emailKeyEarly);
+        final mapSnap = await tx.get(mapRef);
+
+        final mappedId =
+            ((mapSnap.data() ?? const <String, dynamic>{})['userDocId'] ?? '')
+                .toString();
+        if (mapSnap.exists && mappedId.isNotEmpty && mappedId != uid) {
+          // Legacy mapping exists to a different document. Respect it; do not create users/<uid> or rewrite mapping.
+          ensuredUserEarly = true; // We already have a user record to use.
+        } else if (mapSnap.exists && mappedId == uid) {
+          // Mapping already points to this uid; ensure users/<uid> exists and is up-to-date.
+          final uSnap = await tx.get(userRef);
+          if (!uSnap.exists) {
+            ensuredAccountNumber = existingPersonalCandidate.isNotEmpty
+                ? existingPersonalCandidate
+                : '';
+            final data = <String, dynamic>{
+              'uid': uid,
+              'email': email,
+              'emailLower': emailKeyEarly,
+              if (displayName.isNotEmpty) 'displayName': displayName,
+              if (photoURL.isNotEmpty) 'photoURL': photoURL,
+              'dateCreated': FieldValue.serverTimestamp(),
+              'createdAt': FieldValue.serverTimestamp(),
+              'lastLoginAt': FieldValue.serverTimestamp(),
+              'updatedAt': FieldValue.serverTimestamp(),
+            };
+            if (ensuredAccountNumber.isNotEmpty) {
+              data['accountNumber'] = ensuredAccountNumber;
+            }
+            tx.set(userRef, data);
+          } else {
+            final data = uSnap.data();
+            ensuredAccountNumber = ((data?['accountNumber']) ?? '').toString();
+            if (ensuredAccountNumber.isEmpty) {
+              ensuredAccountNumber = existingPersonalCandidate.isNotEmpty
+                  ? existingPersonalCandidate
+                  : '';
+            }
+            final upd = <String, dynamic>{
+              'uid': uid,
+              'email': email,
+              'emailLower': emailKeyEarly,
+              if (displayName.isNotEmpty) 'displayName': displayName,
+              if (photoURL.isNotEmpty) 'photoURL': photoURL,
+              if (ensuredAccountNumber.isNotEmpty)
+                'accountNumber': ensuredAccountNumber,
+              if ((data?['dateCreated']) == null)
+                'dateCreated': FieldValue.serverTimestamp(),
+              if ((data?['createdAt']) == null)
+                'createdAt': FieldValue.serverTimestamp(),
+              'lastLoginAt': FieldValue.serverTimestamp(),
+              'updatedAt': FieldValue.serverTimestamp(),
+            };
+            tx.set(userRef, upd, SetOptions(merge: true));
+          }
+          // Keep mapping as-is; it already points to uid.
+          ensuredUserEarly = true;
+        } else {
+          // Mapping does not exist; defer to adoption flow to find and reuse a legacy user doc.
+          // Do not create users/<uid> or write mapping here to avoid duplicates.
+        }
+      });
+      if (ensuredUserEarly) {
+        try {
+          // If mapping pointed elsewhere, prefer persisting that id locally for future reference
+          final mapping = await FirebaseFirestore.instance
+              .collection('userEmails')
+              .doc(emailKeyEarly)
+              .get();
+          final chosenId =
+              ((mapping.data() ?? const <String, dynamic>{})['userDocId'] ?? '')
+                  .toString();
+          if (chosenId.isNotEmpty) await box.put(userDocIdKey, chosenId);
+          if (chosenId == uid && ensuredAccountNumber.isNotEmpty) {
+            await box.put(personalKey, ensuredAccountNumber);
+          }
+          debugPrint(
+            'BB ensureUser: honored mapping to users/$chosenId (personal=$ensuredAccountNumber)',
+          );
+        } catch (_) {}
+      }
+    } catch (e) {
+      debugPrint('BB ensureUser: failed to ensure/adopt user early: $e');
+    }
     // If we cannot reach/repair the user doc (rules/offline), prefer the
     // personal account first as the active account to avoid confusing state.
-    bool preferPersonalFirst = false;
+    // We always prefer the known personal account as initial active when available.
     String? storedPersonal;
     try {
       final pv = box.get(personalKey);
@@ -81,24 +294,34 @@ class _MyAppState extends State<MyApp> {
 
     // 1) Prefer adopting an existing user doc by email; do not create a new one if one exists
     String accountNumber = '';
+    bool wrotePersonalThisSession = false;
+    // If we already ensured or honored existing mapping, avoid heavy adoption queries.
+    if (ensuredUserEarly && ensuredAccountNumber.isNotEmpty) {
+      accountNumber = ensuredAccountNumber;
+      try {
+        await box.put(personalKey, accountNumber);
+        wrotePersonalThisSession = true;
+      } catch (_) {}
+    }
     try {
+      if (ensuredUserEarly && ensuredAccountNumber.isNotEmpty) {
+        // We already resolved a personal account; skip heavy adoption.
+        throw '_skip_adoption_';
+      }
       final usersCol = FirebaseFirestore.instance.collection('users');
       final emailKey = email.trim().toLowerCase();
-      // Prefer a previously adopted user doc id if present
       final persistedUserDocId = box.get(userDocIdKey) as String?;
       DocumentSnapshot<Map<String, dynamic>>? adopted;
       String? mappedIdFromMapping;
       bool mappingDocExists = false;
-      // Track if mapping points to a missing doc (not used directly, but indicates repair path)
+
       if (persistedUserDocId != null && persistedUserDocId.isNotEmpty) {
         try {
           final snap = await usersCol.doc(persistedUserDocId).get();
-          if (snap.exists) {
-            adopted = snap;
-          }
+          if (snap.exists) adopted = snap;
         } catch (_) {}
       }
-      // Check global mapping userEmails/<emailLower> for canonical user doc id
+
       if (adopted == null) {
         try {
           final mappingRef = FirebaseFirestore.instance
@@ -106,56 +329,58 @@ class _MyAppState extends State<MyApp> {
               .doc(emailKey);
           final m = await mappingRef.get();
           if (m.exists) {
+            mappingDocExists = true;
             final data = m.data();
             final mappedId =
                 ((data ?? const <String, dynamic>{})['userDocId'] ?? '')
                     as String;
             if (mappedId.isNotEmpty) {
-              mappingDocExists = true;
               mappedIdFromMapping = mappedId;
               final snap = await usersCol.doc(mappedId).get();
-              if (snap.exists) {
-                adopted = snap;
-              } else {
-                // Mapping points to a missing doc; we'll repair it when we write chosen
-              }
+              if (snap.exists) adopted = snap;
             }
           }
         } catch (_) {}
       }
-      // Try case-insensitive matching: first by emailLower, then fallbacks by email
+
       List<DocumentSnapshot<Map<String, dynamic>>> candidates = [];
       if (adopted == null) {
-        final byLower = await usersCol
-            .where('emailLower', isEqualTo: emailKey)
-            .limit(20)
-            .get();
-        candidates = byLower.docs
-            .cast<DocumentSnapshot<Map<String, dynamic>>>();
-      }
-      if (candidates.isEmpty) {
-        final exact = await usersCol
-            .where('email', isEqualTo: email)
-            .limit(20)
-            .get();
-        candidates = exact.docs.cast<DocumentSnapshot<Map<String, dynamic>>>();
-        if (candidates.isEmpty && emailKey != email) {
-          final lowerOnEmail = await usersCol
-              .where('email', isEqualTo: emailKey)
+        try {
+          final byLower = await usersCol
+              .where('emailLower', isEqualTo: emailKey)
               .limit(20)
               .get();
-          candidates = lowerOnEmail.docs
+          candidates = byLower.docs
               .cast<DocumentSnapshot<Map<String, dynamic>>>();
-        }
-        // Legacy field fallbacks for older user docs that may not have 'email' or 'emailLower'
-        if (candidates.isEmpty) {
-          for (final field in const [
-            'mail',
-            'emailAddress',
-            'userEmail',
-            'gmail',
-            'username',
-          ]) {
+        } catch (_) {}
+      }
+      if (candidates.isEmpty) {
+        try {
+          final exact = await usersCol
+              .where('email', isEqualTo: email)
+              .limit(20)
+              .get();
+          candidates = exact.docs
+              .cast<DocumentSnapshot<Map<String, dynamic>>>();
+          if (candidates.isEmpty && emailKey != email) {
+            final lowerOnEmail = await usersCol
+                .where('email', isEqualTo: emailKey)
+                .limit(20)
+                .get();
+            candidates = lowerOnEmail.docs
+                .cast<DocumentSnapshot<Map<String, dynamic>>>();
+          }
+        } catch (_) {}
+      }
+      if (candidates.isEmpty) {
+        for (final field in const [
+          'mail',
+          'emailAddress',
+          'userEmail',
+          'gmail',
+          'username',
+        ]) {
+          try {
             final q1 = await usersCol
                 .where(field, isEqualTo: email)
                 .limit(20)
@@ -174,34 +399,35 @@ class _MyAppState extends State<MyApp> {
                   .cast<DocumentSnapshot<Map<String, dynamic>>>();
               break;
             }
-          }
+          } catch (_) {}
         }
       }
       if (adopted == null && candidates.isEmpty) {
-        // Try direct doc IDs that may have been used historically
-        final emailIdSnap = await usersCol.doc(email).get();
-        if (emailIdSnap.exists) {
-          candidates = [emailIdSnap];
-        } else {
-          final emailLowerIdSnap = await usersCol.doc(emailKey).get();
-          if (emailLowerIdSnap.exists) {
-            candidates = [emailLowerIdSnap];
+        try {
+          final emailIdSnap = await usersCol.doc(email).get();
+          if (emailIdSnap.exists) {
+            candidates = [emailIdSnap];
+          } else {
+            final emailLowerIdSnap = await usersCol.doc(emailKey).get();
+            if (emailLowerIdSnap.exists) {
+              candidates = [emailLowerIdSnap];
+            }
           }
-        }
+        } catch (_) {}
       }
       if (adopted == null && candidates.isEmpty) {
-        // As a final attempt, search by uid field in any user doc
-        final byUid = await usersCol
-            .where('uid', isEqualTo: uid)
-            .limit(20)
-            .get();
-        if (byUid.docs.isNotEmpty) {
-          candidates = byUid.docs
-              .cast<DocumentSnapshot<Map<String, dynamic>>>();
-        }
+        try {
+          final byUid = await usersCol
+              .where('uid', isEqualTo: uid)
+              .limit(20)
+              .get();
+          if (byUid.docs.isNotEmpty) {
+            candidates = byUid.docs
+                .cast<DocumentSnapshot<Map<String, dynamic>>>();
+          }
+        } catch (_) {}
       }
       if (adopted != null || candidates.isNotEmpty) {
-        // Pick a doc that already has an accountNumber, otherwise first
         DocumentSnapshot<Map<String, dynamic>> chosen;
         if (adopted != null) {
           chosen = adopted;
@@ -220,8 +446,6 @@ class _MyAppState extends State<MyApp> {
         }
         var data = chosen.data() ?? <String, dynamic>{};
         accountNumber = (data['accountNumber'] ?? '').toString();
-
-        // Ensure chosen has uid/email/dateCreated
         await chosen.reference.set({
           'uid': uid,
           'email': email,
@@ -229,8 +453,6 @@ class _MyAppState extends State<MyApp> {
           if ((data['dateCreated']) == null)
             'dateCreated': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true));
-
-        // Ensure an accountNumber exists on the chosen doc
         if (accountNumber.isEmpty) {
           String genLetters(int n) {
             const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -259,28 +481,13 @@ class _MyAppState extends State<MyApp> {
             'accountNumber': accountNumber,
           }, SetOptions(merge: true));
         }
-
-        // Best-effort delete other duplicates for this email/emailLower
-        for (final d in candidates) {
-          if (d.id != chosen.id) {
-            try {
-              await d.reference.delete();
-            } catch (_) {
-              // ignore permission/rules failures
-            }
-          }
-        }
-        // Also clean up a stray users/<uid> if it's a different doc than chosen
+        await box.put(userDocIdKey, chosen.id);
         try {
-          final uidRef = usersCol.doc(uid);
-          final uidSnap = await uidRef.get();
-          if (uidSnap.exists && uidSnap.id != chosen.id) {
-            await uidRef.delete();
+          if (accountNumber.isNotEmpty) {
+            await box.put(personalKey, accountNumber);
+            wrotePersonalThisSession = true;
           }
         } catch (_) {}
-        // Persist adopted doc id so we use the same one next time
-        await box.put(userDocIdKey, chosen.id);
-        // Write/update mapping so other devices adopt the same doc id (repairs stale mapping)
         try {
           await FirebaseFirestore.instance
               .collection('userEmails')
@@ -294,7 +501,6 @@ class _MyAppState extends State<MyApp> {
               }, SetOptions(merge: true));
         } catch (_) {}
       } else {
-        // No user doc exists for this email; enforce canonical mapping via transaction
         String ensureAccountNumber() {
           String genLetters(int n) {
             const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -321,61 +527,93 @@ class _MyAppState extends State<MyApp> {
           return 'BB-${genLetters(4)}-${genDigits(4)}';
         }
 
-        // Case A: Mapping exists -> create/repair the mapped user doc atomically
         if (mappingDocExists &&
             (mappedIdFromMapping != null && mappedIdFromMapping.isNotEmpty)) {
-          final mappedId =
-              mappedIdFromMapping; // non-null, enforced by check above
-          await FirebaseFirestore.instance.runTransaction((tx) async {
-            final mappingRef = FirebaseFirestore.instance
-                .collection('userEmails')
-                .doc(emailKey);
-            final userRef = usersCol.doc(mappedId);
-            final mSnap = await tx.get(mappingRef);
-            // Keep mapping doc in sync and (re)create missing user doc at mapped id
-            final uSnap = await tx.get(userRef);
-            Map<String, dynamic> newData = {
-              'uid': uid,
-              'email': email,
-              'emailLower': emailKey,
-              'dateCreated': FieldValue.serverTimestamp(),
-            };
-            if (!uSnap.exists) {
-              accountNumber = ensureAccountNumber();
-              newData['accountNumber'] = accountNumber;
-              tx.set(userRef, newData);
-            } else {
-              final data = uSnap.data();
-              accountNumber = ((data?['accountNumber']) ?? '').toString();
-              tx.set(userRef, newData, SetOptions(merge: true));
-            }
-            final mappingData = {
-              'userDocId': mappedId,
-              'emailLower': emailKey,
-              'email': email,
-              'uid': uid,
-              if (!mSnap.exists) 'createdAt': FieldValue.serverTimestamp(),
-              'updatedAt': FieldValue.serverTimestamp(),
-            };
-            tx.set(mappingRef, mappingData, SetOptions(merge: true));
-          });
-          await box.put(userDocIdKey, mappedId);
-          // Best-effort duplicate cleanup (keep only mappedId for this email)
+          final mappedId = mappedIdFromMapping;
+          bool ok = false;
           try {
-            final dupQ = await usersCol
-                .where('emailLower', isEqualTo: emailKey)
-                .get();
-            for (final d in dupQ.docs) {
-              if (d.id != mappedId) {
-                try {
-                  await d.reference.delete();
-                } catch (_) {}
+            await FirebaseFirestore.instance.runTransaction((tx) async {
+              final mappingRef = FirebaseFirestore.instance
+                  .collection('userEmails')
+                  .doc(emailKey);
+              final userRef = usersCol.doc(mappedId);
+              final mSnap = await tx.get(mappingRef);
+              final uSnap = await tx.get(userRef);
+              Map<String, dynamic> newData = {
+                'uid': uid,
+                'email': email,
+                'emailLower': emailKey,
+                'dateCreated': FieldValue.serverTimestamp(),
+              };
+              if (!uSnap.exists) {
+                accountNumber = ensureAccountNumber();
+                newData['accountNumber'] = accountNumber;
+                tx.set(userRef, newData);
+              } else {
+                final data = uSnap.data();
+                accountNumber = ((data?['accountNumber']) ?? '').toString();
+                tx.set(userRef, newData, SetOptions(merge: true));
               }
+              final mappingData = {
+                'userDocId': mappedId,
+                'emailLower': emailKey,
+                'email': email,
+                'uid': uid,
+                if (!mSnap.exists) 'createdAt': FieldValue.serverTimestamp(),
+                'updatedAt': FieldValue.serverTimestamp(),
+              };
+              tx.set(mappingRef, mappingData, SetOptions(merge: true));
+            });
+            await box.put(userDocIdKey, mappedId);
+            ok = true;
+          } catch (_) {
+            ok = false;
+          }
+          if (!ok || accountNumber.isEmpty) {
+            try {
+              await FirebaseFirestore.instance.runTransaction((tx) async {
+                final mappingRef = FirebaseFirestore.instance
+                    .collection('userEmails')
+                    .doc(emailKey);
+                final userRef = usersCol.doc(uid);
+                final mSnap = await tx.get(mappingRef);
+                final uSnap = await tx.get(userRef);
+                Map<String, dynamic> newData = {
+                  'uid': uid,
+                  'email': email,
+                  'emailLower': emailKey,
+                  'dateCreated': FieldValue.serverTimestamp(),
+                };
+                if (!uSnap.exists) {
+                  accountNumber = ensureAccountNumber();
+                  newData['accountNumber'] = accountNumber;
+                  tx.set(userRef, newData);
+                } else {
+                  final data = uSnap.data();
+                  accountNumber = ((data?['accountNumber']) ?? '').toString();
+                  tx.set(userRef, newData, SetOptions(merge: true));
+                }
+                final mappingData = {
+                  'userDocId': uid,
+                  'emailLower': emailKey,
+                  'email': email,
+                  'uid': uid,
+                  if (!mSnap.exists) 'createdAt': FieldValue.serverTimestamp(),
+                  'updatedAt': FieldValue.serverTimestamp(),
+                };
+                tx.set(mappingRef, mappingData, SetOptions(merge: true));
+              });
+              await box.put(userDocIdKey, uid);
+            } catch (_) {}
+          }
+          try {
+            if (accountNumber.isNotEmpty) {
+              await box.put(personalKey, accountNumber);
+              wrotePersonalThisSession = true;
             }
           } catch (_) {}
         } else {
-          // Case B: No mapping exists -> atomically claim mapping and create the user doc
-          final proposedId = emailKey.isNotEmpty ? emailKey : uid;
+          final proposedId = uid;
           bool claimed = false;
           try {
             await FirebaseFirestore.instance.runTransaction((tx) async {
@@ -384,7 +622,6 @@ class _MyAppState extends State<MyApp> {
                   .doc(emailKey);
               final mSnap = await tx.get(mappingRef);
               if (mSnap.exists) {
-                // Someone else claimed; abort this path
                 return;
               }
               final userRef = usersCol.doc(proposedId);
@@ -420,24 +657,15 @@ class _MyAppState extends State<MyApp> {
               claimed = true;
             });
           } catch (_) {}
-
           if (claimed) {
             await box.put(userDocIdKey, proposedId);
-            // Best-effort duplicate cleanup (keep only proposedId for this email)
             try {
-              final dupQ = await usersCol
-                  .where('emailLower', isEqualTo: emailKey)
-                  .get();
-              for (final d in dupQ.docs) {
-                if (d.id != proposedId) {
-                  try {
-                    await d.reference.delete();
-                  } catch (_) {}
-                }
+              if (accountNumber.isNotEmpty) {
+                await box.put(personalKey, accountNumber);
+                wrotePersonalThisSession = true;
               }
             } catch (_) {}
           } else {
-            // Mapping was claimed by another client; adopt it now
             try {
               final mappingSnap = await FirebaseFirestore.instance
                   .collection('userEmails')
@@ -461,17 +689,10 @@ class _MyAppState extends State<MyApp> {
                       'dateCreated': FieldValue.serverTimestamp(),
                   }, SetOptions(merge: true));
                   await box.put(userDocIdKey, mapped);
-                  // Best-effort duplicate cleanup
                   try {
-                    final dupQ = await usersCol
-                        .where('emailLower', isEqualTo: emailKey)
-                        .get();
-                    for (final d in dupQ.docs) {
-                      if (d.id != mapped) {
-                        try {
-                          await d.reference.delete();
-                        } catch (_) {}
-                      }
+                    if (accountNumber.isNotEmpty) {
+                      await box.put(personalKey, accountNumber);
+                      wrotePersonalThisSession = true;
                     }
                   } catch (_) {}
                 }
@@ -480,38 +701,107 @@ class _MyAppState extends State<MyApp> {
           }
         }
       }
-    } catch (_) {
-      // Firestore may be unreachable; prefer stored personal number if available
-      preferPersonalFirst = true;
-      if (storedPersonal != null && storedPersonal.isNotEmpty) {
+    } catch (e) {
+      if (e == '_skip_adoption_') {
+        // no-op: proceed
+      } else if (storedPersonal != null && storedPersonal.isNotEmpty) {
         accountNumber = storedPersonal;
       } else {
-        String genLetters(int n) {
-          const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-          final r = Random();
-          return String.fromCharCodes(
-            List.generate(
-              n,
-              (_) => letters.codeUnitAt(r.nextInt(letters.length)),
-            ),
-          );
-        }
+        // Stay empty to avoid offline duplicates
+      }
+    }
 
-        String genDigits(int n) {
-          const digits = '0123456789';
-          final r = Random();
-          return String.fromCharCodes(
-            List.generate(
-              n,
-              (_) => digits.codeUnitAt(r.nextInt(digits.length)),
-            ),
-          );
-        }
+    // Post-adoption summary for diagnostics
+    try {
+      final storedPersonal = box.get('personalAccountNumber_$uid');
+      debugPrint(
+        'BB post-adoption: uid=$uid email=$email personal=$accountNumber storedPersonal=$storedPersonal wroteThisSession=$wrotePersonalThisSession',
+      );
+    } catch (_) {}
 
-        accountNumber = 'BB-${genLetters(4)}-${genDigits(4)}';
+    // Client-side backfill: ensure our member profile (email/displayName)
+    // exists for accounts we belong to. This mirrors the server backfill and
+    // helps owners see Gmail in members subcollection without extra lookups.
+    try {
+      final accsByMember = await FirebaseFirestore.instance
+          .collection('accounts')
+          .where('members', arrayContains: uid)
+          .limit(25)
+          .get();
+      final accsByOwner = await FirebaseFirestore.instance
+          .collection('accounts')
+          .where('createdBy', isEqualTo: uid)
+          .limit(25)
+          .get();
+      // Include legacy ownership by email for pre-adoption accounts
+      List<QueryDocumentSnapshot<Map<String, dynamic>>> ownerByEmailDocs =
+          const [];
+      try {
+        final q = await FirebaseFirestore.instance
+            .collection('accounts')
+            .where('createdByEmail', isEqualTo: email)
+            .limit(25)
+            .get();
+        ownerByEmailDocs = q.docs;
+      } catch (_) {}
+      final ids = {
+        ...accsByMember.docs.map((d) => d.id),
+        ...accsByOwner.docs.map((d) => d.id),
+        ...ownerByEmailDocs.map((d) => d.id),
+      };
+      for (final id in ids) {
         try {
-          await box.put(personalKey, accountNumber);
+          final repo = SharedAccountRepository(accountId: id, uid: uid);
+          await repo.ensureMembership(displayName: displayName, email: email);
         } catch (_) {}
+      }
+    } catch (_) {}
+
+    // If we just resolved a personal accountNumber this session, override any
+    // previously saved active to open personal first (unless explicitly hidden).
+    if (wrotePersonalThisSession &&
+        accountNumber.isNotEmpty &&
+        !hidden.contains(accountNumber)) {
+      bool canPreferPersonal = false;
+      try {
+        final s = await FirebaseFirestore.instance
+            .collection('accounts')
+            .doc(accountNumber)
+            .get();
+        if (s.exists) {
+          final d = s.data();
+          final cb = ((d ?? const <String, dynamic>{})['createdBy'] ?? '')
+              .toString();
+          final cbe = ((d ?? const <String, dynamic>{})['createdByEmail'] ?? '')
+              .toString();
+          final cbel =
+              ((d ?? const <String, dynamic>{})['createdByEmailLower'] ?? '')
+                  .toString();
+          final mems =
+              ((d ?? const <String, dynamic>{})['members'] as List?)
+                  ?.whereType<dynamic>()
+                  .map((e) => e.toString())
+                  .toList() ??
+              const <String>[];
+          canPreferPersonal =
+              (cb.isNotEmpty && cb == uid) ||
+              (cbe.isNotEmpty && cbe.toLowerCase() == emailLowerForCompare) ||
+              (cbel.isNotEmpty && cbel == emailLowerForCompare) ||
+              mems.contains(uid);
+        }
+      } catch (_) {}
+      if (canPreferPersonal && active != accountNumber) {
+        active = accountNumber;
+        if (!savedAccounts.contains(accountNumber)) {
+          savedAccounts.add(accountNumber);
+        }
+        await box.put(linkedKey, savedAccounts);
+        await box.put(activeKey, active);
+        debugPrint('BB init: override active to personal=$accountNumber');
+      } else {
+        debugPrint(
+          'BB init: personal exists?=$canPreferPersonal; not overriding active',
+        );
       }
     }
 
@@ -532,34 +822,71 @@ class _MyAppState extends State<MyApp> {
               .get();
           docs = q2.docs;
         }
+        // Also consider legacy ownership by email for older accounts
+        if (docs.isEmpty) {
+          try {
+            final q3 = await FirebaseFirestore.instance
+                .collection('accounts')
+                .where('createdByEmail', isEqualTo: email)
+                .limit(10)
+                .get();
+            if (q3.docs.isNotEmpty) {
+              docs = q3.docs;
+            }
+          } catch (_) {}
+          if (docs.isEmpty) {
+            try {
+              final q3b = await FirebaseFirestore.instance
+                  .collection('accounts')
+                  .where('createdByEmailLower', isEqualTo: emailLowerForCompare)
+                  .limit(10)
+                  .get();
+              if (q3b.docs.isNotEmpty) {
+                docs = q3b.docs;
+              }
+            } catch (_) {}
+          }
+        }
         // Keep original order of fetched account ids (member/owner)
-        final fetchedOrdered = docs.map((d) => d.id).toList();
-        // Append personal accountNumber to the end (do not make it default)
+        final fetchedOrderedRaw = docs.map((d) => d.id).toList();
+        // Respect local hidden list for default selection purposes
+        final fetchedOrdered = fetchedOrderedRaw
+            .where((id) => !hidden.contains(id))
+            .toList();
+        debugPrint(
+          'BB init: personal=$accountNumber hidden=${hidden.toList()}',
+        );
+        debugPrint(
+          'BB init: fetchedOrdered=$fetchedOrdered (raw=$fetchedOrderedRaw)',
+        );
+        // Append personal accountNumber to the end only if it exists (avoid phantom IDs)
         if (accountNumber.isNotEmpty &&
             !fetchedOrdered.contains(accountNumber)) {
-          fetchedOrdered.add(accountNumber);
+          try {
+            final s = await FirebaseFirestore.instance
+                .collection('accounts')
+                .doc(accountNumber)
+                .get();
+            if (s.exists) {
+              fetchedOrdered.add(accountNumber);
+            }
+          } catch (_) {}
         }
         if (fetchedOrdered.isNotEmpty) {
-          final seen = <String>{...fetchedOrdered};
-          for (final k in box.keys) {
-            if (k is String && k.startsWith('linkedAccounts_')) {
-              final v = box.get(k);
-              if (v is List && v.isNotEmpty) {
-                seen.addAll(v.whereType<String>());
-              }
+          // Always prefer personal when known and not hidden to provision it first
+          if (wrotePersonalThisSession) {
+            final canUsePersonal =
+                accountNumber.isNotEmpty &&
+                fetchedOrdered.contains(accountNumber);
+            if (canUsePersonal) {
+              active = accountNumber;
             }
           }
-          final legacy = box.get('linkedAccounts');
-          if (legacy is List && legacy.isNotEmpty) {
-            seen.addAll(legacy.whereType<String>());
-          }
-          savedAccounts = seen.toList();
-          // Choose active: if user doc couldn't be repaired/reached, prefer
-          // the personal account first; otherwise prefer a real shared account.
           if (active == null || !savedAccounts.contains(active)) {
-            if (preferPersonalFirst &&
+            final canUsePersonal =
                 accountNumber.isNotEmpty &&
-                fetchedOrdered.contains(accountNumber)) {
+                fetchedOrdered.contains(accountNumber);
+            if (canUsePersonal) {
               active = accountNumber;
             } else {
               final real = fetchedOrdered
@@ -568,65 +895,121 @@ class _MyAppState extends State<MyApp> {
               active = real.isNotEmpty ? real.first : fetchedOrdered.first;
             }
           }
-          await box.put(linkedKey, savedAccounts);
+          debugPrint('BB init: chosenActive=$active');
+          // Do NOT overwrite the user's curated list; only ensure the chosen
+          // active exists in it and remove any hidden entries.
+          final curated = <String>{
+            ...savedAccounts.where((id) => !hidden.contains(id)),
+            // Persist fetched account ids into the saved list for provider checks
+            ...fetchedOrdered.where((id) => !hidden.contains(id)),
+          };
+          curated.add(active);
+          // Maintain a small stable order: keep existing order, then append others
+          final existingOrder = savedAccounts.where(
+            (id) => curated.contains(id),
+          );
+          final extras = curated.difference(existingOrder.toSet()).toList();
+          final newSaved = [...existingOrder, ...extras];
+          await box.put(linkedKey, newSaved);
+          savedAccounts = newSaved;
           await box.put(activeKey, active);
+          debugPrint(
+            'BB init: persisted active to $activeKey=$active; linked=${newSaved.toList()}',
+          );
         }
       } catch (_) {
         // Ignore; we'll provision locally if needed
       }
     }
 
-    // 3) Provision a local personal account if still none
+    // 3) Avoid generating a new personal account offline. If we still don't
+    // have an active account, try to use a known personal or any previously
+    // saved account. Validate existence before selecting to avoid phantom IDs.
     if (active == null) {
-      String genId() {
-        const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-        const digits = '23456789';
-        final r = Random();
-        String pick(int n, String chars) => String.fromCharCodes(
-          List.generate(n, (_) => chars.codeUnitAt(r.nextInt(chars.length))),
-        );
-        return 'BB-${pick(4, letters)}-${pick(4, digits)}';
-      }
-
-      // Prefer a previously stored personal account number if present
-      String personalId = storedPersonal ?? genId();
-      int attempts = 0;
-      while (savedAccounts.contains(personalId) && attempts < 5) {
-        personalId = genId();
-        attempts++;
-      }
-      final accNum2 = accountNumber;
-      active = accNum2.isNotEmpty ? accNum2 : personalId;
-      if (!savedAccounts.contains(active)) {
-        savedAccounts.insert(0, active);
-      }
-      // Persist personal id if we just established it
-      try {
-        if ((storedPersonal == null || storedPersonal.isEmpty) &&
-            active.isNotEmpty) {
-          await box.put(personalKey, personalId);
-        }
-      } catch (_) {}
-      final seen = <String>{...savedAccounts};
-      for (final k in box.keys) {
-        if (k is String && k.startsWith('linkedAccounts_')) {
-          final v = box.get(k);
-          if (v is List && v.isNotEmpty) {
-            seen.addAll(v.whereType<String>());
+      final candidate = accountNumber.isNotEmpty
+          ? accountNumber
+          : (storedPersonal ??
+                (savedAccounts.isNotEmpty ? savedAccounts.first : ''));
+      if (candidate.isNotEmpty) {
+        bool exists = false;
+        bool accessible = false;
+        try {
+          final snap = await FirebaseFirestore.instance
+              .collection('accounts')
+              .doc(candidate)
+              .get();
+          exists = snap.exists;
+          if (exists) {
+            final data = snap.data();
+            final createdBy =
+                ((data ?? const <String, dynamic>{})['createdBy'] ?? '')
+                    .toString();
+            final createdByEmail =
+                ((data ?? const <String, dynamic>{})['createdByEmail'] ?? '')
+                    .toString();
+            final members =
+                ((data ?? const <String, dynamic>{})['members'] as List?)
+                    ?.whereType<dynamic>()
+                    .map((e) => e.toString())
+                    .toList() ??
+                const <String>[];
+            accessible =
+                (createdBy.isNotEmpty && createdBy == uid) ||
+                (createdByEmail.isNotEmpty &&
+                    createdByEmail.toLowerCase() == emailLowerForCompare) ||
+                members.contains(uid);
           }
+        } catch (_) {}
+        if ((!exists || !accessible) && savedAccounts.isNotEmpty) {
+          // Prefer a known existing saved account (assumed valid from earlier fetch)
+          // Find first accessible saved account
+          for (final id in savedAccounts) {
+            try {
+              final s = await FirebaseFirestore.instance
+                  .collection('accounts')
+                  .doc(id)
+                  .get();
+              if (!s.exists) continue;
+              final d = s.data();
+              final cb = ((d ?? const <String, dynamic>{})['createdBy'] ?? '')
+                  .toString();
+              final cbe =
+                  ((d ?? const <String, dynamic>{})['createdByEmail'] ?? '')
+                      .toString();
+              final mems =
+                  ((d ?? const <String, dynamic>{})['members'] as List?)
+                      ?.whereType<dynamic>()
+                      .map((e) => e.toString())
+                      .toList() ??
+                  const <String>[];
+              final ok =
+                  (cb.isNotEmpty && cb == uid) ||
+                  (cbe.isNotEmpty &&
+                      cbe.toLowerCase() == emailLowerForCompare) ||
+                  mems.contains(uid);
+              if (ok) {
+                active = id;
+                break;
+              }
+            } catch (_) {}
+          }
+        } else if (exists && accessible) {
+          active = candidate;
+        }
+        final a = active;
+        if (a != null && a.isNotEmpty) {
+          if (!savedAccounts.contains(a)) {
+            savedAccounts.insert(0, a);
+          }
+          await box.put(linkedKey, savedAccounts);
+          await box.put(activeKey, a);
         }
       }
-      final legacy = box.get('linkedAccounts');
-      if (legacy is List && legacy.isNotEmpty) {
-        seen.addAll(legacy.whereType<String>());
-      }
-      savedAccounts = seen.toList();
-      await box.put(linkedKey, savedAccounts);
-      await box.put(activeKey, active);
     }
 
-    // Persist merged list for this user and device-wide bucket
-    final mergedForUser = <String>{...savedAccounts};
+    // Persist merged list for device-wide bucket only; do not change per-user list
+    final latestSaved = List<String>.from(box.get(linkedKey) ?? savedAccounts);
+    final mergedForUser = <String>{...latestSaved};
     for (final k in box.keys) {
       if (k is String && k.startsWith('linkedAccounts_')) {
         final v = box.get(k);
@@ -641,8 +1024,7 @@ class _MyAppState extends State<MyApp> {
     }
     final mergedList = mergedForUser.toList()..sort();
     // Do NOT overwrite the user's own linked list with the merged set.
-    // Keep only their own savedAccounts in linkedKey to allow local removals to persist.
-    await box.put(linkedKey, savedAccounts);
+    // Keep only their own per-user list in linkedKey to allow local removals to persist.
     final deviceKey = 'linkedAccounts_device';
     final devVal = box.get(deviceKey);
     final devSet = <String>{
@@ -651,11 +1033,338 @@ class _MyAppState extends State<MyApp> {
     };
     await box.put(deviceKey, devSet.toList()..sort());
 
+    // Try selecting an accessible account from device-known list if none chosen yet
+    if (active == null || active.trim().isEmpty) {
+      final devCandidates = (devSet.toList()..sort());
+      for (final id in devCandidates) {
+        if (hidden.contains(id)) continue;
+        try {
+          final s = await FirebaseFirestore.instance
+              .collection('accounts')
+              .doc(id)
+              .get();
+          if (!s.exists) continue;
+          final d = s.data();
+          final cb = ((d ?? const <String, dynamic>{})['createdBy'] ?? '')
+              .toString();
+          final cbe = ((d ?? const <String, dynamic>{})['createdByEmail'] ?? '')
+              .toString();
+          final mems =
+              ((d ?? const <String, dynamic>{})['members'] as List?)
+                  ?.whereType<dynamic>()
+                  .map((e) => e.toString())
+                  .toList() ??
+              const <String>[];
+          final ok =
+              (cb.isNotEmpty && cb == uid) ||
+              (cbe.isNotEmpty && cbe.toLowerCase() == emailLowerForCompare) ||
+              mems.contains(uid);
+          if (ok) {
+            active = id;
+            // Ensure this id is in per-user linked list for consistency
+            if (!savedAccounts.contains(id)) {
+              savedAccounts.add(id);
+              await box.put(linkedKey, savedAccounts);
+            }
+            await box.put(activeKey, active);
+            debugPrint('BB init: device-known selected active=$active');
+            break;
+          }
+        } catch (_) {}
+      }
+      // If still none, consider an optimistic pick from device-known.
+      // IMPORTANT: If we already know the user's personal accountNumber, skip
+      // this optimistic selection so that the first-login fallback below can
+      // create/select the personal account instead of sticking to a stale,
+      // inaccessible id from another user/session.
+      if (active == null || active.trim().isEmpty) {
+        if (accountNumber.isNotEmpty) {
+          debugPrint(
+            'BB init: skipping optimistic device-known pick; favoring personal provisioning',
+          );
+        } else {
+          final fallback = devCandidates.firstWhere(
+            (id) => !hidden.contains(id),
+            orElse: () => '',
+          );
+          if (fallback.isNotEmpty) {
+            active = fallback;
+            if (!savedAccounts.contains(fallback)) {
+              savedAccounts.add(fallback);
+              await box.put(linkedKey, savedAccounts);
+            }
+            await box.put(activeKey, active);
+            debugPrint('BB init: device-known optimistic active=$active');
+          }
+        }
+      }
+    }
+
+    // Final fallback: if no active selected yet, force-select a sensible default
+    // Prefer an account owned by this Gmail (createdByEmail) then personal account number,
+    // but validate that the doc exists and is not hidden.
+    if (active == null || active.trim().isEmpty) {
+      String? forced;
+      try {
+        final q = await FirebaseFirestore.instance
+            .collection('accounts')
+            .where('createdByEmail', isEqualTo: email)
+            .limit(1)
+            .get();
+        if (q.docs.isNotEmpty) forced = q.docs.first.id;
+      } catch (_) {}
+      if ((forced == null || forced.isEmpty)) {
+        try {
+          final q = await FirebaseFirestore.instance
+              .collection('accounts')
+              .where('createdByEmailLower', isEqualTo: emailLowerForCompare)
+              .limit(1)
+              .get();
+          if (q.docs.isNotEmpty) forced = q.docs.first.id;
+        } catch (_) {}
+      }
+      if ((forced == null || forced.isEmpty) &&
+          accountNumber.isNotEmpty &&
+          !hidden.contains(accountNumber)) {
+        // Only force to personal if it exists
+        try {
+          final s = await FirebaseFirestore.instance
+              .collection('accounts')
+              .doc(accountNumber)
+              .get();
+          if (s.exists) {
+            final d = s.data();
+            final cb = ((d ?? const <String, dynamic>{})['createdBy'] ?? '')
+                .toString();
+            final cbe =
+                ((d ?? const <String, dynamic>{})['createdByEmail'] ?? '')
+                    .toString();
+            final mems =
+                ((d ?? const <String, dynamic>{})['members'] as List?)
+                    ?.whereType<dynamic>()
+                    .map((e) => e.toString())
+                    .toList() ??
+                const <String>[];
+            final ok =
+                (cb.isNotEmpty && cb == uid) ||
+                (cbe.isNotEmpty && cbe.toLowerCase() == emailLowerForCompare) ||
+                mems.contains(uid);
+            forced = ok ? accountNumber : null;
+          } else {
+            forced = null;
+          }
+        } catch (_) {}
+      }
+      if (forced != null && forced.isNotEmpty) {
+        active = forced;
+        if (!savedAccounts.contains(forced)) {
+          savedAccounts.add(forced);
+          await box.put(linkedKey, savedAccounts);
+        }
+        await box.put(activeKey, forced);
+        debugPrint('BB init: force-selected active=$forced');
+      } else if (savedAccounts.isNotEmpty) {
+        // As a last resort, use the first saved account that isn't hidden and is accessible
+        String? fb;
+        for (final id in savedAccounts) {
+          if (hidden.contains(id)) continue;
+          try {
+            final s = await FirebaseFirestore.instance
+                .collection('accounts')
+                .doc(id)
+                .get();
+            if (!s.exists) continue;
+            final d = s.data();
+            final cb = ((d ?? const <String, dynamic>{})['createdBy'] ?? '')
+                .toString();
+            final cbe =
+                ((d ?? const <String, dynamic>{})['createdByEmail'] ?? '')
+                    .toString();
+            final mems =
+                ((d ?? const <String, dynamic>{})['members'] as List?)
+                    ?.whereType<dynamic>()
+                    .map((e) => e.toString())
+                    .toList() ??
+                const <String>[];
+            final ok =
+                (cb.isNotEmpty && cb == uid) ||
+                (cbe.isNotEmpty && cbe.toLowerCase() == emailLowerForCompare) ||
+                mems.contains(uid);
+            if (ok) {
+              fb = id;
+              break;
+            }
+          } catch (_) {}
+        }
+        if (fb != null) {
+          active = fb;
+        }
+        if (active != null && active.isNotEmpty) {
+          await box.put(activeKey, active);
+        }
+        debugPrint('BB init: fallback-selected active=$active');
+      }
+    }
+
+    // Final quick retry: if still no active, attempt a short accessible query selection
+    if (active == null || active.trim().isEmpty) {
+      try {
+        String? pick;
+        // Prefer membership
+        try {
+          final q1 = await FirebaseFirestore.instance
+              .collection('accounts')
+              .where('members', arrayContains: uid)
+              .limit(1)
+              .get();
+          if (q1.docs.isNotEmpty) pick = q1.docs.first.id;
+        } catch (_) {}
+        // Then owner by uid
+        if (pick == null) {
+          try {
+            final q2 = await FirebaseFirestore.instance
+                .collection('accounts')
+                .where('createdBy', isEqualTo: uid)
+                .limit(1)
+                .get();
+            if (q2.docs.isNotEmpty) pick = q2.docs.first.id;
+          } catch (_) {}
+        }
+        // Lastly owner by email (legacy)
+        if (pick == null) {
+          try {
+            final q3 = await FirebaseFirestore.instance
+                .collection('accounts')
+                .where('createdByEmail', isEqualTo: email)
+                .limit(1)
+                .get();
+            if (q3.docs.isNotEmpty) pick = q3.docs.first.id;
+          } catch (_) {}
+          if (pick == null) {
+            try {
+              final q3b = await FirebaseFirestore.instance
+                  .collection('accounts')
+                  .where('createdByEmailLower', isEqualTo: emailLowerForCompare)
+                  .limit(1)
+                  .get();
+              if (q3b.docs.isNotEmpty) pick = q3b.docs.first.id;
+            } catch (_) {}
+          }
+        }
+        if (pick != null && pick.isNotEmpty) {
+          active = pick;
+          if (!savedAccounts.contains(pick)) {
+            savedAccounts.add(pick);
+            await box.put(linkedKey, savedAccounts);
+          }
+          await box.put(activeKey, pick);
+          debugPrint('BB init: quick-retry selected active=$pick');
+        }
+      } catch (_) {}
+    }
+
+    // Broad-scan fallback: fetch a small batch and filter client-side using case-insensitive email
+    if (active == null || active.trim().isEmpty) {
+      try {
+        final qs = await FirebaseFirestore.instance
+            .collection('accounts')
+            .limit(30)
+            .get();
+        for (final d in qs.docs) {
+          final data = d.data();
+          final cb = ((data)['createdBy'] ?? '').toString();
+          final cbe = ((data)['createdByEmail'] ?? '').toString();
+          final mems =
+              ((data)['members'] as List?)
+                  ?.whereType<dynamic>()
+                  .map((e) => e.toString())
+                  .toList() ??
+              const <String>[];
+          final ok =
+              (cb.isNotEmpty && cb == uid) ||
+              (cbe.isNotEmpty && cbe.toLowerCase() == emailLowerForCompare) ||
+              mems.contains(uid);
+          if (ok) {
+            active = d.id;
+            if (!savedAccounts.contains(d.id)) {
+              savedAccounts.add(d.id);
+              await box.put(linkedKey, savedAccounts);
+            }
+            await box.put(activeKey, d.id);
+            debugPrint('BB init: broad-scan selected active=${d.id}');
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+
     if (!mounted) return;
+    if (active == null || active.trim().isEmpty) {
+      debugPrint('BB init: WARNING - no active account could be selected');
+    }
+    // First-login fallback: if we still have no active but we do know the user's
+    // personal accountNumber, prefer selecting an existing owned/member account
+    // before attempting to create. Only create if truly no existing account is found.
+    if (active == null || active.trim().isEmpty) {
+      if (accountNumber.isNotEmpty && !hidden.contains(accountNumber)) {
+        try {
+          final repo = SharedAccountRepository(
+            accountId: accountNumber,
+            uid: uid,
+          );
+          // Check if any existing account is already owned or joined by this user
+          String? existing;
+          try {
+            final q1 = await FirebaseFirestore.instance
+                .collection('accounts')
+                .where('createdBy', isEqualTo: uid)
+                .limit(1)
+                .get();
+            if (q1.docs.isNotEmpty) existing = q1.docs.first.id;
+          } catch (_) {}
+          if (existing == null) {
+            try {
+              final q2 = await FirebaseFirestore.instance
+                  .collection('accounts')
+                  .where('createdByEmailLower', isEqualTo: emailLowerForCompare)
+                  .limit(1)
+                  .get();
+              if (q2.docs.isNotEmpty) existing = q2.docs.first.id;
+            } catch (_) {}
+          }
+          if (existing == null) {
+            try {
+              final q3 = await FirebaseFirestore.instance
+                  .collection('accounts')
+                  .where('members', arrayContains: uid)
+                  .limit(1)
+                  .get();
+              if (q3.docs.isNotEmpty) existing = q3.docs.first.id;
+            } catch (_) {}
+          }
+          if (existing != null && existing.isNotEmpty) {
+            active = existing;
+          } else {
+            final created = await repo.createPersonalAccount(email: email);
+            active = accountNumber;
+            debugPrint(
+              'BB init: ensured personal exists (created=$created) and set active=$active',
+            );
+          }
+          if (!savedAccounts.contains(accountNumber)) {
+            savedAccounts.add(accountNumber);
+            await box.put(linkedKey, savedAccounts);
+          }
+          await box.put(activeKey, active);
+        } catch (_) {}
+      }
+    }
+    // Use the latest per-user saved list for UI
+    final finalSaved = List<String>.from(box.get(linkedKey) ?? savedAccounts);
     setState(() {
       isSignedIn = true;
       accountId = active;
-      linkedAccounts = savedAccounts;
+      linkedAccounts = finalSaved;
     });
 
     // Eagerly init local notifications so permission prompt appears early
@@ -759,6 +1468,9 @@ class _MyAppState extends State<MyApp> {
     final activeKey = uid != null ? 'accountId_$uid' : 'accountId';
     List<String> savedAccounts = List<String>.from(box.get(linkedKey) ?? []);
     String? savedActive = box.get(activeKey) as String?;
+    if (savedActive != null && savedActive.trim().isEmpty) {
+      savedActive = null;
+    }
     // If signed-in and empty cache, fetch accounts once (owner or member)
     if (uid != null && savedAccounts.isEmpty) {
       try {
@@ -774,7 +1486,21 @@ class _MyAppState extends State<MyApp> {
             .limit(20)
             .get();
         final ownerIds = q2.docs.map((d) => d.id);
-        savedAccounts = {...memberIds, ...ownerIds}.toList();
+        // Also include legacy accounts owned by email (pre-adoption)
+        Iterable<String> ownerByEmailIds = const <String>[];
+        try {
+          final q3 = await FirebaseFirestore.instance
+              .collection('accounts')
+              .where('createdByEmail', isEqualTo: user?.email ?? '')
+              .limit(20)
+              .get();
+          ownerByEmailIds = q3.docs.map((d) => d.id);
+        } catch (_) {}
+        savedAccounts = {
+          ...memberIds,
+          ...ownerIds,
+          ...ownerByEmailIds,
+        }.toList();
         if (savedAccounts.isNotEmpty) {
           await box.put(linkedKey, savedAccounts);
           savedActive ??= savedAccounts.first;
@@ -859,6 +1585,12 @@ class MainTabsScaffold extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (activeAccountId == null) {
+      // UI-level guard: if we have any linked accounts but no active yet, pick the first one.
+      if (linkedAccounts.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          onSwitchAccount(linkedAccounts.first);
+        });
+      }
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     return MainTabsPageProvider(accountId: activeAccountId!);
@@ -1435,6 +2167,7 @@ class MainTabsPageProvider extends StatefulWidget {
 class _MainTabsPageProviderState extends State<MainTabsPageProvider> {
   bool _ready = false;
   String? _ensureError;
+  bool _ensureStarted = false;
 
   @override
   void initState() {
@@ -1443,16 +2176,160 @@ class _MainTabsPageProviderState extends State<MainTabsPageProvider> {
   }
 
   Future<void> _ensure() async {
+    if (_ensureStarted) return;
+    _ensureStarted = true;
     final user = FirebaseAuth.instance.currentUser!;
     try {
       final repo = SharedAccountRepository(
         accountId: widget.accountId,
         uid: user.uid,
       );
-      await repo.ensureMembership(
-        displayName: user.displayName,
-        email: user.email,
+      // If this is the user's personal account number and it doesn't exist,
+      // do NOT auto-create it here. Creation must be an explicit user action.
+      // We also never auto-adopt a random opened id as personal. This avoids
+      // accidental duplicates.
+      bool isPersonal = false;
+      try {
+        final box = await Hive.openBox('budgetBox');
+        final personalKey = 'personalAccountNumber_${user.uid}';
+        final localPersonal = (box.get(personalKey) as String?) ?? '';
+        debugPrint(
+          'Ensure[Provider]: accountId=${widget.accountId} localPersonal=$localPersonal',
+        );
+        if (localPersonal.isNotEmpty && localPersonal == widget.accountId) {
+          isPersonal = true;
+        } else {
+          // Best-effort fetch from users/<uid>
+          try {
+            final u = await FirebaseFirestore.instance
+                .collection('users')
+                .doc(user.uid)
+                .get();
+            final accNum = ((u.data()?['accountNumber']) ?? '').toString();
+            debugPrint('Ensure[Provider]: userDoc.accountNumber=$accNum');
+            if (accNum.isNotEmpty && accNum == widget.accountId) {
+              isPersonal = true;
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+
+      // Check if account exists; do not create implicitly
+      Map<String, dynamic>? exists;
+      try {
+        exists = await repo.getAccountOnce();
+      } catch (_) {}
+      debugPrint(
+        'Ensure[Provider]: exists? ${exists != null} isPersonal=$isPersonal',
       );
+      if (exists != null) {
+        // Only ensure membership if the account exists
+        await repo.ensureMembership(
+          displayName: user.displayName,
+          email: user.email,
+        );
+      } else {
+        if (isPersonal) {
+          // Before creating, avoid collection queries (denied by rules). Instead, scan known ids from Hive
+          // and validate with document get() which is permitted by rules for existence.
+          bool hasAnyAccessible = false;
+          try {
+            final box = await Hive.openBox('budgetBox');
+            final linkedKey = 'linkedAccounts_${user.uid}';
+            final deviceKey = 'linkedAccounts_device';
+            final List<String> perUser = List<String>.from(
+              box.get(linkedKey) ?? [],
+            );
+            final List<String> device = List<String>.from(
+              box.get(deviceKey) ?? [],
+            );
+            final candidates = <String>{...perUser, ...device}.toList()..sort();
+            for (final id in candidates) {
+              try {
+                final s = await FirebaseFirestore.instance
+                    .collection('accounts')
+                    .doc(id)
+                    .get();
+                if (!s.exists) continue;
+                final d = s.data();
+                final cb = ((d ?? const <String, dynamic>{})['createdBy'] ?? '')
+                    .toString();
+                final cbe =
+                    ((d ?? const <String, dynamic>{})['createdByEmail'] ?? '')
+                        .toString();
+                final cbel =
+                    ((d ?? const <String, dynamic>{})['createdByEmailLower'] ??
+                            '')
+                        .toString();
+                final mems =
+                    ((d ?? const <String, dynamic>{})['members'] as List?)
+                        ?.whereType<dynamic>()
+                        .map((e) => e.toString())
+                        .toList() ??
+                    const <String>[];
+                final ok =
+                    (cb.isNotEmpty && cb == user.uid) ||
+                    (cbe.isNotEmpty &&
+                        cbe.toLowerCase() ==
+                            (user.email ?? '').toLowerCase()) ||
+                    (cbel.isNotEmpty &&
+                        cbel == (user.email ?? '').toLowerCase()) ||
+                    mems.contains(user.uid);
+                if (ok) {
+                  hasAnyAccessible = true;
+                  break;
+                }
+              } catch (_) {}
+            }
+          } catch (_) {}
+          if (hasAnyAccessible) {
+            debugPrint(
+              'Ensure[Provider]: found existing accessible account; skipping auto-create for personal ${widget.accountId}',
+            );
+            // Optionally show a hint to switch accounts
+            if (mounted) {
+              try {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text(
+                      'Existing account found. Use Switch to select it.',
+                    ),
+                  ),
+                );
+              } catch (_) {}
+            }
+          } else {
+            // No accessible accounts exist: create the personal now.
+            try {
+              final created = await repo.createPersonalAccount(
+                email: user.email,
+              );
+              if (created) {
+                debugPrint(
+                  'Ensure[Provider]: auto-created personal ${widget.accountId}',
+                );
+              } else {
+                debugPrint(
+                  'Ensure[Provider]: personal already existed (no-op) ${widget.accountId}',
+                );
+              }
+              await repo.ensureMembership(
+                displayName: user.displayName,
+                email: user.email,
+              );
+            } catch (e) {
+              debugPrint(
+                'Ensure[Provider]: failed to auto-create personal: $e',
+              );
+            }
+          }
+        } else {
+          // Non-personal id: do not auto-create
+          debugPrint(
+            'Ensure[Provider]: account not found and not personal; skipping auto-create for ${widget.accountId}',
+          );
+        }
+      }
     } catch (_) {
       // Allow navigation even if Firebase is not configured yet, but keep why.
       try {
@@ -1466,6 +2343,8 @@ class _MainTabsPageProviderState extends State<MainTabsPageProvider> {
         print(_ensureError);
         // ignore: avoid_print
         print(st);
+      } finally {
+        if (mounted) setState(() => _ready = true);
       }
     }
     if (mounted) setState(() => _ready = true);

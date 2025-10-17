@@ -146,43 +146,57 @@ class SharedAccountRepository {
     return snap.data();
   }
 
-  // Ensure account exists and add current user as a member (no restrictions)
+  // Ensure account exists and upsert current user as a member via subdoc (client-allowed)
+  // Avoid updating the root account doc to prevent owner-only restrictions.
   Future<void> ensureMembership({String? displayName, String? email}) async {
-    await _db.runTransaction((tx) async {
-      // READ PHASE (all reads must occur before any writes in a transaction)
-      final accountSnap = await tx.get(_accountDoc);
-
-      // Decide what needs to be written based on the read results
-      final bool createAccount = !accountSnap.exists;
-
-      // Capture existing members and props if account exists
-      List<String> members = [];
-      if (accountSnap.exists) {
-        final data = accountSnap.data() ?? {};
-        members = List<String>.from(data['members'] ?? []);
+    // Confirm account exists (allowed by rules: allow get on accounts)
+    try {
+      final accountSnap = await _accountDoc.get();
+      if (!accountSnap.exists) {
+        throw StateError('Account not found.');
       }
+    } catch (_) {
+      // If we cannot verify existence due to transient issues, proceed best-effort
+    }
 
-      final bool needsJoin = !createAccount && !members.contains(uid);
-
-      // WRITE PHASE (after all reads)
-      if (createAccount) {
-        tx.set(_accountDoc, {
-          'createdAt': FieldValue.serverTimestamp(),
-          'createdBy': uid,
-          if (email != null) 'createdByEmail': email,
-          'members': [uid],
-          // isJoint flag not enforced for membership; left as-is or default false
-          'isJoint': false,
-        });
-        // creator implicitly joined
-      } else if (needsJoin) {
-        // Always allow adding authenticated user to members
-        members.add(uid);
-        tx.update(_accountDoc, {'members': members});
+    // Resolve missing displayName/email from users/<uid> if possible
+    try {
+      if ((displayName == null || displayName.isEmpty) ||
+          (email == null || email.isEmpty)) {
+        final userDoc = await _db.collection('users').doc(uid).get();
+        final u = userDoc.data();
+        if (u != null) {
+          displayName = (displayName == null || displayName.isEmpty)
+              ? (u['displayName'] as String?)
+              : displayName;
+          email = (email == null || email.isEmpty)
+              ? (u['email'] as String?)
+              : email;
+        }
       }
-    });
+    } catch (_) {}
 
-    // Create meta config outside the transaction so rules see membership state
+    // First, upsert members/{uid} (allowed by rules for the user)
+    try {
+      final docRef = _membersCol.doc(uid);
+      final snap = await docRef.get();
+      final joinedAtValue = snap.exists
+          ? (snap.data()?['joinedAt'] ?? FieldValue.serverTimestamp())
+          : FieldValue.serverTimestamp();
+      await docRef.set({
+        'uid': uid,
+        if (displayName != null && displayName.isNotEmpty)
+          'displayName': displayName,
+        if (email != null && email.isNotEmpty) 'email': email,
+        'joinedAt': joinedAtValue,
+        'lastAccessAt': FieldValue.serverTimestamp(),
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    } catch (_) {
+      // Non-fatal; if this fails due to rules, UI will still try read-only.
+    }
+
+    // Then, best-effort: create meta config (now likely allowed because membership exists)
     try {
       final metaSnap = await _metaDoc.get();
       if (!metaSnap.exists) {
@@ -195,54 +209,43 @@ class SharedAccountRepository {
     } catch (_) {
       // Best-effort: ignore if rules or network temporarily block; UI can set later
     }
-
-    // Upsert member profile to track who accessed and when
-    try {
-      final docRef = _membersCol.doc(uid);
-      final snap = await docRef.get();
-      final joinedAtValue = snap.exists
-          ? (snap.data()?['joinedAt'] ?? FieldValue.serverTimestamp())
-          : FieldValue.serverTimestamp();
-      await docRef.set({
-        'uid': uid,
-        'displayName': displayName,
-        'email': email,
-        'joinedAt': joinedAtValue,
-        'lastAccessAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (_) {
-      // Non-fatal; account still usable. Can be restricted by rules; adjust as needed.
-    }
   }
 
   // Explicitly provision a new personal account for this uid (used for “Create” flow)
-  Future<void> createPersonalAccount({String? email}) async {
+  // Returns true if a new account was created, false if it already existed (no-op).
+  Future<bool> createPersonalAccount({String? email}) async {
+    var created = false;
     await _db.runTransaction((tx) async {
       final snap = await tx.get(_accountDoc);
       if (snap.exists) return; // already exists
+      created = true;
       tx.set(_accountDoc, {
         'createdAt': FieldValue.serverTimestamp(),
         'createdBy': uid,
         if (email != null) 'createdByEmail': email,
+        if (email != null) 'createdByEmailLower': email.toLowerCase(),
         'members': [uid],
         'isJoint': false,
       });
     });
-    try {
-      await _metaDoc.set({
-        'limits': {'Expenses': 0.0},
-        'goals': {'Savings': 0.0},
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (_) {}
-    try {
-      await _membersCol.doc(uid).set({
-        'uid': uid,
-        'email': email,
-        'joinedAt': FieldValue.serverTimestamp(),
-        'lastAccessAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (_) {}
+    if (created) {
+      try {
+        await _metaDoc.set({
+          'limits': {'Expenses': 0.0},
+          'goals': {'Savings': 0.0},
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+      } catch (_) {}
+      try {
+        await _membersCol.doc(uid).set({
+          'uid': uid,
+          'email': email,
+          'joinedAt': FieldValue.serverTimestamp(),
+          'lastAccessAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+      } catch (_) {}
+    }
+    return created;
   }
 
   // Owner: list join requests for this account
@@ -335,6 +338,7 @@ class SharedAccountRepository {
         if (email != null) 'email': email,
         'joinedAt': FieldValue.serverTimestamp(),
         'lastAccessAt': FieldValue.serverTimestamp(),
+        'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
     });
 
@@ -347,6 +351,93 @@ class SharedAccountRepository {
         'at': FieldValue.serverTimestamp(),
       });
     } catch (_) {}
+  }
+
+  // Owner-only: backfill members subdocs with email/displayName from users/{uid}
+  // This helps owners identify members by Gmail without leaving the account.
+  Future<void> backfillAllMemberProfilesAsOwner({int limit = 50}) async {
+    try {
+      final accSnap = await _accountDoc.get();
+      if (!accSnap.exists) return;
+      final acc = accSnap.data() ?? <String, dynamic>{};
+      final isOwner = (acc['createdBy'] as String?) == uid;
+      if (!isOwner)
+        return; // Only the owner may write other members' profiles (per rules)
+
+      final members = List<String>.from(acc['members'] ?? const <String>[]);
+      if (members.isEmpty) return;
+
+      // Prepare a quick lookup for existing profiles
+      final existing = await _membersCol.limit(limit).get();
+      final existingMap = {for (final d in existing.docs) d.id: d.data()};
+
+      for (final m in members) {
+        try {
+          final data = existingMap[m] ?? const <String, dynamic>{};
+          final hasEmail =
+              (data['email'] is String) &&
+              (data['email'] as String).trim().isNotEmpty;
+          final hasName =
+              (data['displayName'] is String) &&
+              (data['displayName'] as String).trim().isNotEmpty;
+          if (hasEmail && hasName) continue;
+
+          final uSnap = await _db.collection('users').doc(m).get();
+          if (!uSnap.exists) continue;
+          final u = uSnap.data() ?? const <String, dynamic>{};
+          final update = <String, dynamic>{
+            'uid': m,
+            'updatedAt': FieldValue.serverTimestamp(),
+          };
+          if (!hasEmail &&
+              (u['email'] is String) &&
+              (u['email'] as String).trim().isNotEmpty) {
+            update['email'] = (u['email'] as String).trim();
+          }
+          if (!hasName &&
+              (u['displayName'] is String) &&
+              (u['displayName'] as String).trim().isNotEmpty) {
+            update['displayName'] = (u['displayName'] as String).trim();
+          }
+          if (update.length > 2) {
+            await _membersCol.doc(m).set(update, SetOptions(merge: true));
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  // Adopt ownership when the stored createdByEmail matches the caller's email.
+  // Sets createdBy = uid and ensures the caller is in members.
+  Future<void> adoptOwnershipIfEmailMatches(String? callerEmail) async {
+    if (callerEmail == null || callerEmail.trim().isEmpty) {
+      throw StateError('Your account has no email.');
+    }
+    final callerEmailLower = callerEmail.trim().toLowerCase();
+    await _db.runTransaction((tx) async {
+      final snap = await tx.get(_accountDoc);
+      if (!snap.exists) {
+        throw StateError('Account not found.');
+      }
+      final data = snap.data() ?? <String, dynamic>{};
+      final createdBy = (data['createdBy'] as String?) ?? '';
+      final createdByEmail = ((data['createdByEmail'] as String?) ?? '')
+          .toLowerCase();
+      // If already owner, nothing to do
+      if (createdBy == uid) return;
+      if (createdByEmail.isEmpty || createdByEmail != callerEmailLower) {
+        throw StateError('This account was not created with your Gmail.');
+      }
+      final members = List<String>.from(data['members'] ?? const <String>[]);
+      if (!members.contains(uid)) members.add(uid);
+      tx.update(_accountDoc, {
+        'createdBy': uid,
+        'members': members,
+        'updatedAt': FieldValue.serverTimestamp(),
+        'adoptedBy': uid,
+        'adoptedAt': FieldValue.serverTimestamp(),
+      });
+    });
   }
 
   // Requester: check own request status
