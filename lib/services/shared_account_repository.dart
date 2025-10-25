@@ -361,8 +361,9 @@ class SharedAccountRepository {
       if (!accSnap.exists) return;
       final acc = accSnap.data() ?? <String, dynamic>{};
       final isOwner = (acc['createdBy'] as String?) == uid;
-      if (!isOwner)
+      if (!isOwner) {
         return; // Only the owner may write other members' profiles (per rules)
+      }
 
       final members = List<String>.from(acc['members'] ?? const <String>[]);
       if (members.isEmpty) return;
@@ -1053,6 +1054,9 @@ class SharedAccountRepository {
       'Repeat': data['repeat']?.toString() ?? 'None',
       'Enabled': (data['enabled'] as bool?) ?? true,
       'Note': data['note']?.toString() ?? '',
+      // New: persist reminders-per-day and default to 1 when missing
+      'RemindersPerDay': ((data['remindersPerDay'] as num?)?.toInt() ?? 1)
+          .clamp(0, 1),
       'CreatedBy': data['createdBy'],
     };
   }
@@ -1093,6 +1097,9 @@ class SharedAccountRepository {
       'repeat': item['Repeat'] ?? 'None',
       'enabled': item['Enabled'] ?? true,
       'note': item['Note'],
+      // New: store reminders-per-day as an integer field (0..1). Default 1.
+      'remindersPerDay': ((item['RemindersPerDay'] as num?)?.toInt() ?? 1)
+          .clamp(0, 1),
       'createdBy': uid,
       'updatedAt': FieldValue.serverTimestamp(),
     };

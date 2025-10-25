@@ -1,9 +1,109 @@
 import 'package:flutter/material.dart';
 import 'dart:ui';
+import 'dart:convert';
 import 'package:intl/intl.dart';
 import 'package:budgetbuddy/widgets/pressable_neumorphic.dart';
 import 'package:budgetbuddy/widgets/app_gradient_background.dart';
+import 'package:hive/hive.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
 import '../../services/notification_service.dart';
+import '../../debug/resched_dump_helper.dart';
+
+// Safety cap: Android devices impose a per-UID limit on concurrent alarms (~500).
+// Keep a conservative headroom to avoid hitting the platform limit during bulk reschedules.
+const int _kMaxConcurrentAlarms = 450;
+// Sliding window: only schedule upcoming this-many days at once; persist the rest
+// Reduced to 3 days to limit number of scheduled alarms (was 14).
+const int _kSlidingWindowDays = 3;
+
+/// Refill scheduled notifications from persisted future plans saved under
+/// the Hive keys `reschedule_future_plan_<index>`.
+/// This is safe to call after `NotificationService().init()` on app launch.
+Future<void> refillScheduledFromPersistedPlans() async {
+  final box = await Hive.openBox('budgetBox');
+  final now = DateTime.now();
+  try {
+    final keys = box.keys
+        .whereType<String>()
+        .where((k) => k.startsWith('reschedule_future_plan_'))
+        .toList();
+    if (keys.isEmpty) return;
+    // Query current pending to know how many we can add
+    final pending = await NotificationService().pendingRequests();
+    int remainingSlots = _kMaxConcurrentAlarms - pending.length;
+    // ignore: avoid_print
+    if (kDebugMode)
+      print(
+        '[ReschedDebug] refill start pending=${pending.length} remainingSlots=$remainingSlots keys=${keys.length}',
+      );
+    for (final key in keys) {
+      if (remainingSlots <= 0) break;
+      try {
+        final list = box.get(key);
+        if (list == null) continue;
+        final entries = (list is List)
+            ? List<Map<String, dynamic>>.from(list)
+            : [];
+        final leftovers = <Map<String, dynamic>>[];
+        for (final e in entries) {
+          if (remainingSlots <= 0) {
+            leftovers.add(e);
+            continue;
+          }
+          try {
+            final dt = DateTime.tryParse(e['dt'] ?? '');
+            if (dt == null) continue;
+            // Only schedule entries within the sliding window
+            if (dt.isBefore(now) ||
+                dt.isAfter(now.add(Duration(days: _kSlidingWindowDays)))) {
+              leftovers.add(e);
+              continue;
+            }
+            final id = (e['id'] as dynamic) as int;
+            // ignore: avoid_print
+            if (kDebugMode)
+              print('[ReschedDebug] refill scheduling id=$id dt=$dt from $key');
+            await NotificationService().schedule(
+              id,
+              title: e['title'] as String,
+              body: e['body'] as String,
+              firstDateTime: dt,
+              repeat: RepeatIntervalMode.none,
+              payload: e['payload'] as String?,
+            );
+            remainingSlots--;
+          } catch (e) {
+            // if scheduling fails, keep the entry for later
+            leftovers.add(e as Map<String, dynamic>);
+          }
+        }
+        if (leftovers.isEmpty) {
+          await box.delete(key);
+        } else {
+          await box.put(key, leftovers);
+        }
+      } catch (e) {
+        // ignore: avoid_print
+        if (kDebugMode)
+          print('[ReschedDebug][ERROR] refill failed for $key: $e');
+      }
+    }
+    // Final debug
+    final pending2 = await NotificationService().pendingRequests();
+    // ignore: avoid_print
+    if (kDebugMode)
+      print(
+        '[ReschedDebug] refill completed pending_before=${pending.length} pending_after=${pending2.length}',
+      );
+  } catch (e) {
+    // ignore: avoid_print
+    if (kDebugMode)
+      print(
+        '[ReschedDebug][ERROR] refillScheduledFromPersistedPlans failed: $e',
+      );
+  }
+}
 
 class BillsTab extends StatefulWidget {
   final List<Map<String, dynamic>> rows;
@@ -13,6 +113,26 @@ class BillsTab extends StatefulWidget {
 
   @override
   State<BillsTab> createState() => _BillsTabState();
+}
+
+/// Helper to reschedule all bills in a list at once.
+/// Safe and idempotent: it cancels and recreates schedules per-bill.
+Future<int> rescheduleAllBills(List<Map<String, dynamic>> rows) async {
+  // Clear all pending local notifications to avoid leftovers from ID scheme changes
+  try {
+    await NotificationService().cancelAll();
+  } catch (_) {}
+  for (int i = 0; i < rows.length; i++) {
+    try {
+      await _BillsTabState._scheduleIfNeeded(i, rows[i]);
+    } catch (_) {}
+  }
+  try {
+    final pending = await NotificationService().pendingRequests();
+    return pending.length;
+  } catch (_) {
+    return 0;
+  }
 }
 
 class _BillsTabState extends State<BillsTab> {
@@ -33,7 +153,7 @@ class _BillsTabState extends State<BillsTab> {
     final currency = NumberFormat.currency(symbol: '₱', decimalDigits: 2);
     // Build a stable index mapping sorted and filtered; display-only
     // We keep original indices for scheduling/cancel IDs
-    bool _matchesQuery(Map<String, dynamic> r) {
+    bool matchesQuery(Map<String, dynamic> r) {
       final q = _query.trim().toLowerCase();
       if (q.isEmpty) return true;
       final name = (r['Name'] ?? '').toString().toLowerCase();
@@ -50,7 +170,7 @@ class _BillsTabState extends State<BillsTab> {
           amt.contains(q);
     }
 
-    int _group(Map<String, dynamic> r) {
+    int group(Map<String, dynamic> r) {
       final enabled = r['Enabled'] == true;
       final repeatStr = (r['Repeat'] ?? 'None').toString();
       final isOneTimePaid = !enabled && repeatStr == 'None';
@@ -61,7 +181,7 @@ class _BillsTabState extends State<BillsTab> {
       return 0; // normal dated item
     }
 
-    int _diffDays(Map<String, dynamic> r) {
+    int diffDays(Map<String, dynamic> r) {
       final dueStr = (r['Due Date'] ?? '') as String;
       final dt = DateTime.tryParse(dueStr);
       if (dt == null) return 1 << 20; // effectively large
@@ -71,20 +191,20 @@ class _BillsTabState extends State<BillsTab> {
       return due0.difference(d0).inDays; // negative => overdue
     }
 
-    List<int> _visibleSortedIndices() {
+    List<int> visibleSortedIndices() {
       final idx = <int>[];
       for (int i = 0; i < rows.length; i++) {
-        if (_matchesQuery(rows[i])) idx.add(i);
+        if (matchesQuery(rows[i])) idx.add(i);
       }
       int byDueAsc(int a, int b) {
         final ra = rows[a];
         final rb = rows[b];
-        final ga = _group(ra);
-        final gb = _group(rb);
+        final ga = group(ra);
+        final gb = group(rb);
         if (ga != gb) return ga.compareTo(gb);
         if (ga == 0) {
-          final da = _diffDays(ra);
-          final db = _diffDays(rb);
+          final da = diffDays(ra);
+          final db = diffDays(rb);
           if (da != db) return da.compareTo(db);
         }
         final na = (ra['Name'] ?? '').toString().toLowerCase();
@@ -122,7 +242,7 @@ class _BillsTabState extends State<BillsTab> {
       return idx;
     }
 
-    final sortedIndices = _visibleSortedIndices();
+    final sortedIndices = visibleSortedIndices();
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: AppGradientBackground(
@@ -234,6 +354,676 @@ class _BillsTabState extends State<BillsTab> {
                             child: const Icon(Icons.filter_list),
                           ),
                         ),
+                        const SizedBox(width: 8),
+                        // Hide debug/test menu in release builds
+                        if (kDebugMode)
+                          PopupMenuButton<String>(
+                            tooltip: 'More',
+                            onSelected: (key) async {
+                              switch (key) {
+                                case 'resched-next':
+                                  try {
+                                    // ignore: avoid_print
+                                    print(
+                                      '[ReschedDebug] user set resched_all_bills_next_launch=true',
+                                    );
+                                    final box = Hive.box('budgetBox');
+                                    // Use a global flag; main_tabs_page will also scope by account when reading
+                                    await box.put(
+                                      'resched_all_bills_next_launch',
+                                      true,
+                                    );
+                                    // ignore: avoid_print
+                                    print(
+                                      '[ReschedDebug] resched_all_bills_next_launch persisted',
+                                    );
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        const SnackBar(
+                                          content: Text(
+                                            'Will reschedule all bills on next app launch',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  } catch (_) {}
+                                  break;
+                                case 'resched-now-debug':
+                                  // Run the reschedule in the background so the UI stays responsive.
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Reschedule started in background',
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                  // Debug trace of user action
+                                  // ignore: avoid_print
+                                  if (kDebugMode)
+                                    print(
+                                      '[ReschedDebug] user invoked resched-now-debug',
+                                    );
+                                  Future(() async {
+                                    try {
+                                      final box = Hive.box('budgetBox');
+                                      // Compute planned schedule for all bills
+                                      final List<Map<String, dynamic>> dump =
+                                          [];
+                                      for (int i = 0; i < rows.length; i++) {
+                                        try {
+                                          final planned =
+                                              _BillsTabState._computePlannedSchedule(
+                                                i,
+                                                rows[i],
+                                              );
+                                          dump.addAll(planned);
+                                        } catch (_) {}
+                                      }
+                                      // Print a concise summary to console for debugging
+                                      // ignore: avoid_print
+                                      if (kDebugMode)
+                                        print(
+                                          '[ReschedDebug] planned_total=${dump.length} entries',
+                                        );
+                                      // Print first few planned entries
+                                      for (
+                                        int i = 0;
+                                        i < dump.length && i < 8;
+                                        i++
+                                      ) {
+                                        final it = dump[i];
+                                        // ignore: avoid_print
+                                        if (kDebugMode)
+                                          print(
+                                            '[ReschedDebug] sample id=${it['id']} dt=${it['dt']} title=${(it['title'] ?? '').toString().replaceAll('\n', ' ')}',
+                                          );
+                                      }
+
+                                      // Cancel all and schedule only future planned items
+                                      await NotificationService().cancelAll();
+                                      int scheduledCount = 0;
+                                      final now = DateTime.now();
+
+                                      // Safety: check how many pending notifications already exist
+                                      // and only schedule up to the configured cap.
+                                      try {
+                                        final pending =
+                                            await NotificationService()
+                                                .pendingRequests();
+                                        final int pendingCount = pending.length;
+                                        int allowed =
+                                            _kMaxConcurrentAlarms -
+                                            pendingCount;
+                                        // ignore: avoid_print
+                                        if (kDebugMode)
+                                          print(
+                                            '[ReschedDebug] pending=$pendingCount allowed_to_schedule=$allowed planned_total=${dump.length}',
+                                          );
+
+                                        if (allowed <= 0) {
+                                          // nothing to schedule; persist dump and return
+                                          for (final item in dump) {
+                                            item['scheduled'] = false;
+                                          }
+                                          await box.put(
+                                            'reschedule_debug_dump',
+                                            dump,
+                                          );
+                                          await box.put(
+                                            'reschedule_debug_count',
+                                            scheduledCount,
+                                          );
+                                          // ignore: avoid_print
+                                          if (kDebugMode)
+                                            print(
+                                              '[ReschedDebug] reached max concurrent alarms; scheduling skipped',
+                                            );
+                                          if (context.mounted) {
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              const SnackBar(
+                                                content: Text(
+                                                  'No available alarm slots to schedule notifications (cap reached)',
+                                                ),
+                                              ),
+                                            );
+                                          }
+                                        } else {
+                                          for (final item in dump) {
+                                            if (allowed <= 0) {
+                                              item['scheduled'] = false;
+                                              continue;
+                                            }
+                                            final dt = DateTime.tryParse(
+                                              item['dt'] ?? '',
+                                            );
+                                            // allow dt >= now (inclusive) for debug reschedule
+                                            if (dt != null &&
+                                                !dt.isBefore(now)) {
+                                              final id = item['id'] as int;
+                                              // Print each schedule attempt to console
+                                              // ignore: avoid_print
+                                              if (kDebugMode)
+                                                print(
+                                                  '[ReschedDebug] scheduling id=$id at $dt',
+                                                );
+                                              await NotificationService()
+                                                  .schedule(
+                                                    id,
+                                                    title:
+                                                        item['title'] as String,
+                                                    body:
+                                                        item['body'] as String,
+                                                    firstDateTime: dt,
+                                                    repeat:
+                                                        RepeatIntervalMode.none,
+                                                    payload:
+                                                        item['payload']
+                                                            as String?,
+                                                  );
+                                              scheduledCount++;
+                                              allowed--;
+                                              item['scheduled'] = true;
+                                            } else {
+                                              item['scheduled'] = false;
+                                            }
+                                          }
+                                        }
+                                      } catch (e) {
+                                        // If pendingRequests failed for some reason, fall back to naive scheduling
+                                        // ignore: avoid_print
+                                        if (kDebugMode)
+                                          print(
+                                            '[ReschedDebug][ERROR] failed to read pendingRequests: $e — proceeding with scheduling but this may hit platform limits',
+                                          );
+                                        for (final item in dump) {
+                                          final dt = DateTime.tryParse(
+                                            item['dt'] ?? '',
+                                          );
+                                          if (dt != null && !dt.isBefore(now)) {
+                                            final id = item['id'] as int;
+                                            // ignore: avoid_print
+                                            if (kDebugMode)
+                                              print(
+                                                '[ReschedDebug] scheduling id=$id at $dt (no pending info)',
+                                              );
+                                            await NotificationService()
+                                                .schedule(
+                                                  id,
+                                                  title:
+                                                      item['title'] as String,
+                                                  body: item['body'] as String,
+                                                  firstDateTime: dt,
+                                                  repeat:
+                                                      RepeatIntervalMode.none,
+                                                  payload:
+                                                      item['payload']
+                                                          as String?,
+                                                );
+                                            scheduledCount++;
+                                            item['scheduled'] = true;
+                                          } else {
+                                            item['scheduled'] = false;
+                                          }
+                                        }
+                                      }
+                                      await box.put(
+                                        'reschedule_debug_dump',
+                                        dump,
+                                      );
+                                      await box.put(
+                                        'reschedule_debug_count',
+                                        scheduledCount,
+                                      );
+                                      // Final summary print
+                                      // ignore: avoid_print
+                                      if (kDebugMode)
+                                        print(
+                                          '[ReschedDebug] scheduled_count=$scheduledCount dumpKey=reschedule_debug_dump',
+                                        );
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(
+                                          context,
+                                        ).showSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              'Rescheduled in background — $scheduledCount notifications scheduled; dump saved as reschedule_debug_dump',
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                    } catch (e) {
+                                      // ignore: avoid_print
+                                      print('[ReschedDebug][ERROR] $e');
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(
+                                          context,
+                                        ).showSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              'Reschedule failed: $e',
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                    }
+                                  });
+                                  break;
+                                case 'view-resched-dump':
+                                  try {
+                                    final box = Hive.box('budgetBox');
+                                    final dump = box.get(
+                                      'reschedule_debug_dump',
+                                    );
+                                    final count = box.get(
+                                      'reschedule_debug_count',
+                                    );
+                                    if (!mounted) break;
+                                    await showDialog<void>(
+                                      context: context,
+                                      builder: (d) {
+                                        if (dump == null) {
+                                          return AlertDialog(
+                                            title: const Text(
+                                              'Reschedule dump',
+                                            ),
+                                            content: const Text(
+                                              'No reschedule dump found.',
+                                            ),
+                                            actions: [
+                                              TextButton(
+                                                onPressed: () =>
+                                                    Navigator.of(d).pop(),
+                                                child: const Text('Close'),
+                                              ),
+                                            ],
+                                          );
+                                        }
+                                        final buf = StringBuffer();
+                                        buf.writeln(
+                                          'Scheduled count: ${count ?? 0}',
+                                        );
+                                        buf.writeln('---');
+                                        try {
+                                          final list = (dump is List)
+                                              ? dump
+                                              : jsonDecode(dump.toString());
+                                          for (final e in list) {
+                                            try {
+                                              final id = e['id'];
+                                              final dt = e['dt'];
+                                              final title = (e['title'] ?? '')
+                                                  .toString();
+                                              buf.writeln(
+                                                'id:$id @ $dt — ${title.length > 60 ? title.substring(0, 60) + '...' : title}',
+                                              );
+                                            } catch (_) {}
+                                          }
+                                        } catch (e) {
+                                          buf.writeln(dump.toString());
+                                        }
+                                        return AlertDialog(
+                                          title: const Text('Reschedule dump'),
+                                          content: SizedBox(
+                                            width: double.maxFinite,
+                                            child: SingleChildScrollView(
+                                              child: Text(buf.toString()),
+                                            ),
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.of(d).pop(),
+                                              child: const Text('Close'),
+                                            ),
+                                          ],
+                                        );
+                                      },
+                                    );
+                                  } catch (e) {
+                                    if (mounted) {
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            'Failed to read dump: $e',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  }
+                                  break;
+                                case 'dump-to-file':
+                                  try {
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        const SnackBar(
+                                          content: Text(
+                                            'Creating reschedule dump file...',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                    // ignore: avoid_print
+                                    if (kDebugMode)
+                                      print(
+                                        '[ReschedDebug] user invoked dump-to-file',
+                                      );
+                                    final path =
+                                        await dumpRescheduleDebugToFile();
+                                    if (path != null) {
+                                      await Clipboard.setData(
+                                        ClipboardData(text: path),
+                                      );
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(
+                                          context,
+                                        ).showSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              'Dump written: $path (path copied to clipboard)',
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                    } else {
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(
+                                          context,
+                                        ).showSnackBar(
+                                          const SnackBar(
+                                            content: Text(
+                                              'Failed to create dump file',
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                    }
+                                  } catch (e) {
+                                    // ignore: avoid_print
+                                    if (kDebugMode)
+                                      print(
+                                        '[ReschedDebug][ERROR] dump-to-file failed: $e',
+                                      );
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            'Failed to create dump file: $e',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  }
+                                  break;
+                                case 'show-pending':
+                                  try {
+                                    final pending = await NotificationService()
+                                        .pendingRequests();
+                                    // debug: log pending size and sample ids
+                                    try {
+                                      final sampleIds = pending
+                                          .take(8)
+                                          .map((p) => p.id)
+                                          .join(',');
+                                      // ignore: avoid_print
+                                      if (kDebugMode)
+                                        print(
+                                          '[ReschedDebug] show-pending got pending=${pending.length} sample_ids=$sampleIds',
+                                        );
+                                    } catch (_) {}
+                                    if (!mounted) break;
+                                    // Try to correlate timestamps from the last debug dump if available
+                                    final box = Hive.box('budgetBox');
+                                    final dumpRaw = box.get(
+                                      'reschedule_debug_dump',
+                                    );
+                                    final Map<int, String> idToDt = {};
+                                    try {
+                                      final list = (dumpRaw is List)
+                                          ? dumpRaw
+                                          : (dumpRaw == null
+                                                ? []
+                                                : jsonDecode(
+                                                    dumpRaw.toString(),
+                                                  ));
+                                      for (final e in list) {
+                                        try {
+                                          final id = e['id'];
+                                          final dt = e['dt'];
+                                          if (id is int && dt is String)
+                                            idToDt[id] = dt;
+                                        } catch (_) {}
+                                      }
+                                    } catch (_) {}
+
+                                    await showDialog<void>(
+                                      context: context,
+                                      builder: (d) {
+                                        final buf = StringBuffer();
+                                        buf.writeln(
+                                          'Pending notifications: ${pending.length}',
+                                        );
+                                        buf.writeln('---');
+                                        for (final p in pending) {
+                                          try {
+                                            final raw = idToDt[p.id];
+                                            String ts = 'n/a';
+                                            try {
+                                              if (raw != null) {
+                                                final dt = DateTime.parse(
+                                                  raw,
+                                                ).toLocal();
+                                                ts = DateFormat(
+                                                  'yyyy-MM-dd HH:mm',
+                                                ).format(dt);
+                                              }
+                                            } catch (_) {}
+                                            buf.writeln(
+                                              'id:${p.id} ts:$ts title:${p.title ?? ''} payload:${p.payload ?? ''}',
+                                            );
+                                          } catch (_) {}
+                                        }
+                                        return AlertDialog(
+                                          title: const Text(
+                                            'Pending notifications',
+                                          ),
+                                          content: SizedBox(
+                                            width: double.maxFinite,
+                                            child: SingleChildScrollView(
+                                              child: Text(buf.toString()),
+                                            ),
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () async {
+                                                await Clipboard.setData(
+                                                  ClipboardData(
+                                                    text: buf.toString(),
+                                                  ),
+                                                );
+                                                if (context.mounted) {
+                                                  ScaffoldMessenger.of(
+                                                    context,
+                                                  ).showSnackBar(
+                                                    const SnackBar(
+                                                      content: Text(
+                                                        'Pending list copied to clipboard',
+                                                      ),
+                                                    ),
+                                                  );
+                                                }
+                                              },
+                                              child: const Text('Copy'),
+                                            ),
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.of(d).pop(),
+                                              child: const Text('Close'),
+                                            ),
+                                          ],
+                                        );
+                                      },
+                                    );
+                                  } catch (e) {
+                                    if (mounted) {
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            'Failed to read pending notifications: $e',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  }
+                                  break;
+                                case 'clear-pending':
+                                  try {
+                                    final confirm = await showDialog<bool>(
+                                      context: context,
+                                      builder: (d) => AlertDialog(
+                                        title: const Text('Clear all pending'),
+                                        content: const Text(
+                                          'Cancel all scheduled notifications? This cannot be undone.',
+                                        ),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () =>
+                                                Navigator.of(d).pop(false),
+                                            child: const Text('No'),
+                                          ),
+                                          TextButton(
+                                            onPressed: () =>
+                                                Navigator.of(d).pop(true),
+                                            child: const Text('Yes'),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                    if (confirm == true) {
+                                      // ignore: avoid_print
+                                      if (kDebugMode)
+                                        print(
+                                          '[ReschedDebug] clear-pending confirmed by user',
+                                        );
+                                      await NotificationService().cancelAll();
+                                      // ignore: avoid_print
+                                      if (kDebugMode)
+                                        print(
+                                          '[ReschedDebug] clear-pending cancelAll() returned',
+                                        );
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(
+                                          context,
+                                        ).showSnackBar(
+                                          const SnackBar(
+                                            content: Text(
+                                              'All pending notifications cleared',
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                    }
+                                  } catch (e) {
+                                    if (mounted) {
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            'Failed to clear pending notifications: $e',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  }
+                                  break;
+                                case 'send-test-now':
+                                  try {
+                                    // Use a high, unlikely-to-collide id for tests
+                                    const testId = 999999;
+                                    // ignore: avoid_print
+                                    if (kDebugMode)
+                                      print(
+                                        '[ReschedDebug] send-test-now invoked testId=$testId',
+                                      );
+                                    await NotificationService().showNow(
+                                      testId,
+                                      title: 'BudgetBuddy test',
+                                      body:
+                                          'This is a test notification. If you don\'t see it, check device notification settings and battery optimizations.',
+                                    );
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        const SnackBar(
+                                          content: Text(
+                                            'Test notification sent',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  } catch (e) {
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            'Failed to send test notification: $e',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  }
+                                  break;
+                              }
+                            },
+                            itemBuilder: (ctx) => const [
+                              PopupMenuItem(
+                                value: 'resched-next',
+                                child: Text('Reschedule all on next launch'),
+                              ),
+                              PopupMenuItem(
+                                value: 'resched-now-debug',
+                                child: Text('Reschedule now (debug)'),
+                              ),
+                              PopupMenuItem(
+                                value: 'dump-to-file',
+                                child: Text('Dump schedule to file'),
+                              ),
+                              PopupMenuItem(
+                                value: 'show-pending',
+                                child: Text('Show pending notifications'),
+                              ),
+                              PopupMenuItem(
+                                value: 'clear-pending',
+                                child: Text('Clear all pending notifications'),
+                              ),
+                              PopupMenuItem(
+                                value: 'send-test-now',
+                                child: Text('Send test now'),
+                              ),
+                            ],
+                            child: PressableNeumorphic(
+                              borderRadius: 24,
+                              padding: const EdgeInsets.all(8),
+                              child: const Icon(Icons.more_vert),
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -352,6 +1142,10 @@ class _BillsTabState extends State<BillsTab> {
                                       child: Switch(
                                         value: enabled,
                                         onChanged: (v) async {
+                                          // ignore: avoid_print
+                                          print(
+                                            '[ReschedDebug] toggle index=$origIndex enabled=$v',
+                                          );
                                           final updated =
                                               Map<String, dynamic>.from(bill);
                                           updated['Enabled'] = v;
@@ -361,7 +1155,8 @@ class _BillsTabState extends State<BillsTab> {
                                               );
                                           newRows[origIndex] = updated;
                                           widget.onRowsChanged(newRows);
-                                          await _scheduleIfNeeded(
+                                          // Schedule in background so UI isn't blocked
+                                          _BillsTabState._scheduleIfNeeded(
                                             origIndex,
                                             updated,
                                           );
@@ -393,6 +1188,10 @@ class _BillsTabState extends State<BillsTab> {
                                                   .toLowerCase();
                                           if (repeat == 'none') {
                                             // One-time: disable reminders and mark as paid
+                                            // ignore: avoid_print
+                                            print(
+                                              '[ReschedDebug] mark as paid (one-time) index=$origIndex',
+                                            );
                                             updated['Enabled'] = false;
                                             final newRows =
                                                 List<Map<String, dynamic>>.from(
@@ -400,7 +1199,8 @@ class _BillsTabState extends State<BillsTab> {
                                                 );
                                             newRows[origIndex] = updated;
                                             widget.onRowsChanged(newRows);
-                                            await _scheduleIfNeeded(
+                                            // Schedule in background so UI isn't blocked
+                                            _BillsTabState._scheduleIfNeeded(
                                               origIndex,
                                               updated,
                                             );
@@ -430,7 +1230,12 @@ class _BillsTabState extends State<BillsTab> {
                                                   >.from(rows);
                                               newRows[origIndex] = updated;
                                               widget.onRowsChanged(newRows);
-                                              await _scheduleIfNeeded(
+                                              // ignore: avoid_print
+                                              print(
+                                                '[ReschedDebug] mark as paid (recurring) advanced index=$origIndex next=$nextDate',
+                                              );
+                                              // Schedule in background so UI isn't blocked
+                                              _BillsTabState._scheduleIfNeeded(
                                                 origIndex,
                                                 updated,
                                               );
@@ -475,6 +1280,11 @@ class _BillsTabState extends State<BillsTab> {
                                           ),
                                         );
                                         if (confirm == true) {
+                                          // Log deletion request and index
+                                          // ignore: avoid_print
+                                          print(
+                                            '[ReschedDebug] delete bill at index=$origIndex requested',
+                                          );
                                           final newRows =
                                               List<Map<String, dynamic>>.from(
                                                 rows,
@@ -482,6 +1292,10 @@ class _BillsTabState extends State<BillsTab> {
                                           newRows.removeAt(origIndex);
                                           widget.onRowsChanged(newRows);
                                           // Cancel the entire notification series for this bill
+                                          // ignore: avoid_print
+                                          print(
+                                            '[ReschedDebug] delete: cancelling series for index=$origIndex',
+                                          );
                                           for (final id in _seriesIds(
                                             origIndex,
                                           )) {
@@ -514,7 +1328,11 @@ class _BillsTabState extends State<BillsTab> {
                                       List<Map<String, dynamic>>.from(rows);
                                   newRows[origIndex] = merged;
                                   widget.onRowsChanged(newRows);
-                                  await _scheduleIfNeeded(origIndex, merged);
+                                  // Schedule in background so UI isn't blocked
+                                  _BillsTabState._scheduleIfNeeded(
+                                    origIndex,
+                                    merged,
+                                  );
                                 }
                               },
                             ),
@@ -538,7 +1356,8 @@ class _BillsTabState extends State<BillsTab> {
           if (created != null) {
             final newRows = List<Map<String, dynamic>>.from(rows)..add(created);
             widget.onRowsChanged(newRows);
-            await _scheduleIfNeeded(newRows.length - 1, created);
+            // Schedule in background so UI isn't blocked
+            _BillsTabState._scheduleIfNeeded(newRows.length - 1, created);
           }
         },
       ),
@@ -602,9 +1421,35 @@ class _BillsTabState extends State<BillsTab> {
       await NotificationService().cancel(id);
     }
 
-    // Schedule daily countdown notifications within last 7 days
+    // Safety: check how many pending notifications already exist and limit scheduling
+    // to avoid triggering the Android per-UID alarm cap.
+    int _remainingSlots = _kMaxConcurrentAlarms;
+    try {
+      final pending = await NotificationService().pendingRequests();
+      _remainingSlots = _kMaxConcurrentAlarms - pending.length;
+      // ignore: avoid_print
+      print(
+        '[ReschedDebug] per-bill check pending=${pending.length} remainingSlots=$_remainingSlots for index=$index',
+      );
+      if (_remainingSlots <= 0) {
+        // Nothing to schedule now — bail out safely.
+        // ignore: avoid_print
+        print(
+          '[ReschedDebug] no remaining alarm slots; skipping scheduling for bill index=$index',
+        );
+        return;
+      }
+    } catch (e) {
+      // ignore: avoid_print
+      print(
+        '[ReschedDebug][ERROR] failed to query pendingRequests: $e — proceeding but may hit platform limits',
+      );
+    }
+
+    // Schedule daily countdown notifications within last N days before due
+    // Reduced from 7 to 3 days per user request.
     final now = DateTime.now();
-    final startWindow = due.subtract(const Duration(days: 7));
+    final startWindow = due.subtract(const Duration(days: _kSlidingWindowDays));
     final start = now.isAfter(startWindow)
         ? DateTime(now.year, now.month, now.day, hour, minute)
         : DateTime(
@@ -617,22 +1462,15 @@ class _BillsTabState extends State<BillsTab> {
 
     // Configurable notifications per day at fixed local times to avoid crossing midnight.
     // Use daytime slots compatible with PH time. Adjust here if you prefer different windows.
-    const allSlots = <int>[
-      9,
-      10,
-      12,
-      14,
-      16,
-      18,
-      20,
-      21,
-    ]; // hours in local time
+    // Use a single daily slot (once per day) to reduce scheduled alarms.
+    const allSlots = <int>[9]; // hours in local time (morning)
     final remindersPerDay = (bill['RemindersPerDay'] is num)
-        ? (bill['RemindersPerDay'] as num).clamp(0, 8).toInt()
-        : 8;
+        ? (bill['RemindersPerDay'] as num).clamp(0, 1).toInt()
+        : 1; // default to 1 per day
     final dailySlots = allSlots.take(remindersPerDay).toList();
     final base = _notifIdFromIndex(index);
     int dayIndex = 0;
+    final leftovers = <Map<String, dynamic>>[];
     for (
       DateTime d = start;
       !d.isAfter(due);
@@ -660,6 +1498,20 @@ class _BillsTabState extends State<BillsTab> {
         // Align minutes to 0 so the reminders are predictable within the hour.
         final dt = DateTime(d.year, d.month, d.day, slotHour, 0);
         if (dt.isAfter(now)) {
+          if (_remainingSlots <= 0) {
+            // ignore: avoid_print
+            print(
+              '[ReschedDebug] reached cap while scheduling daily window for index=$index — deferring entry',
+            );
+            leftovers.add({
+              'id': base + (dayIndex * dailySlots.length) + slot,
+              'title': title,
+              'body': body,
+              'dt': dt.toIso8601String(),
+              'payload': billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
+            });
+            continue;
+          }
           final id = base + (dayIndex * dailySlots.length) + slot;
           await NotificationService().schedule(
             id,
@@ -669,9 +1521,76 @@ class _BillsTabState extends State<BillsTab> {
             repeat: RepeatIntervalMode.none,
             payload: billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
           );
+          _remainingSlots--;
+        } else {
+          // Past date: skip
         }
       }
       dayIndex++;
+    }
+
+    // Overdue window: schedule the same number of reminders per day for
+    // `_kSlidingWindowDays` after due (reduced from 7 days).
+    final overdueStart = DateTime(
+      due.year,
+      due.month,
+      due.day,
+    ).add(const Duration(days: 1));
+    final overdueEnd = DateTime(
+      due.year,
+      due.month,
+      due.day,
+    ).add(const Duration(days: _kSlidingWindowDays));
+    final overdueBegin = now.isAfter(overdueStart)
+        ? DateTime(now.year, now.month, now.day, 0, 0)
+        : overdueStart;
+    int overdueIndex = 0;
+    for (
+      DateTime d = overdueBegin;
+      !d.isAfter(overdueEnd);
+      d = d.add(const Duration(days: 1))
+    ) {
+      final daysOver = DateTime(
+        d.year,
+        d.month,
+        d.day,
+      ).difference(DateTime(due.year, due.month, due.day)).inDays;
+      final title = 'Overdue: $name';
+      final body =
+          '${NumberFormat.currency(symbol: '₱', decimalDigits: 2).format(amount)} • $daysOver day${daysOver == 1 ? '' : 's'} overdue • due $dateStr $timeStr';
+      for (int slot = 0; slot < dailySlots.length; slot++) {
+        final slotHour = dailySlots[slot];
+        final dt = DateTime(d.year, d.month, d.day, slotHour, 0);
+        if (dt.isAfter(now)) {
+          if (_remainingSlots <= 0) {
+            // ignore: avoid_print
+            print(
+              '[ReschedDebug] reached cap while scheduling overdue window for index=$index — deferring entry',
+            );
+            leftovers.add({
+              'id': base + 600 + (overdueIndex * dailySlots.length) + slot,
+              'title': title,
+              'body': body,
+              'dt': dt.toIso8601String(),
+              'payload': billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
+            });
+            continue;
+          }
+          final id = base + 600 + (overdueIndex * dailySlots.length) + slot;
+          await NotificationService().schedule(
+            id,
+            title: title,
+            body: body,
+            firstDateTime: dt,
+            repeat: RepeatIntervalMode.none,
+            payload: billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
+          );
+          _remainingSlots--;
+        } else {
+          // Past date: skip
+        }
+      }
+      overdueIndex++;
     }
 
     // Also schedule the main due-time notification with optional repeat rule.
@@ -692,14 +1611,200 @@ class _BillsTabState extends State<BillsTab> {
     final finalBody =
         '${NumberFormat.currency(symbol: '₱', decimalDigits: 2).format(amount)} due on $dateStr at $timeStr';
     // Use a stable high slot within the reserved range for the final due-time reminder
-    await NotificationService().schedule(
-      _notifIdFromIndex(index) + 999,
-      title: finalTitle,
-      body: finalBody,
-      firstDateTime: dueClamped,
-      repeat: repeat,
-      payload: billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
-    );
+    // If daily reminders are disabled (0), schedule a single due-time notification.
+    // If > 0, we've already scheduled same-day reminders in the daily loop and
+    // avoid an extra to keep the count consistent.
+    if (dailySlots.isEmpty) {
+      if (_remainingSlots > 0) {
+        await NotificationService().schedule(
+          _notifIdFromIndex(index) + 999,
+          title: finalTitle,
+          body: finalBody,
+          firstDateTime: dueClamped,
+          repeat: repeat,
+          payload: billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
+        );
+        _remainingSlots--;
+      } else {
+        leftovers.add({
+          'id': _notifIdFromIndex(index) + 999,
+          'title': finalTitle,
+          'body': finalBody,
+          'dt': dueClamped.toIso8601String(),
+          'payload': billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
+        });
+      }
+    }
+
+    // Persist any leftover planned entries so they can be scheduled later by the refill helper
+    try {
+      final box = await Hive.openBox('budgetBox');
+      final key = 'reschedule_future_plan_$index';
+      if (leftovers.isEmpty) {
+        await box.delete(key);
+        // ignore: avoid_print
+        print('[ReschedDebug] no leftovers for index=$index; cleared $key');
+      } else {
+        await box.put(key, leftovers);
+        // ignore: avoid_print
+        print('[ReschedDebug] persisted ${leftovers.length} leftovers to $key');
+      }
+    } catch (e) {
+      // ignore: avoid_print
+      print(
+        '[ReschedDebug][ERROR] failed to persist leftovers for index=$index: $e',
+      );
+    }
+  }
+
+  /// Compute planned schedule entries for a bill without scheduling them.
+  /// Returns a list of maps with keys: id, title, body, dt (ISO), payload
+  static List<Map<String, dynamic>> _computePlannedSchedule(
+    int index,
+    Map<String, dynamic> bill,
+  ) {
+    final entries = <Map<String, dynamic>>[];
+    final enabled = bill['Enabled'] == true;
+    if (!enabled) return entries;
+
+    final name = (bill['Name'] ?? 'Bill') as String;
+    final billId = (bill['id'] ?? '').toString();
+    final amount = bill['Amount'] is num
+        ? (bill['Amount'] as num).toDouble()
+        : 0.0;
+    final dateStr = (bill['Due Date'] ?? '') as String; // yyyy-MM-dd
+    final timeStrRaw = (bill['Time'] ?? '') as String; // may be blank
+    final timeStr = timeStrRaw.trim().isEmpty ? '09:00' : timeStrRaw; // HH:mm
+
+    if (dateStr.isEmpty) return entries;
+    final parts = dateStr.split('-');
+    if (parts.length != 3) return entries;
+    final year = int.tryParse(parts[0]) ?? DateTime.now().year;
+    final month = int.tryParse(parts[1]) ?? DateTime.now().month;
+    final day = int.tryParse(parts[2]) ?? DateTime.now().day;
+    final hm = timeStr.split(':');
+    final hour = (hm.isNotEmpty ? int.tryParse(hm[0]) : null) ?? 9;
+    final minute = (hm.length > 1 ? int.tryParse(hm[1]) : null) ?? 0;
+
+    final due = DateTime(year, month, day, hour, minute);
+
+    // Use same slots and RemindersPerDay logic as _scheduleIfNeeded
+    const allSlots = <int>[9];
+    final remindersPerDay = (bill['RemindersPerDay'] is num)
+        ? (bill['RemindersPerDay'] as num).clamp(0, 1).toInt()
+        : 1;
+    final dailySlots = allSlots.take(remindersPerDay).toList();
+    final base = _notifIdFromIndex(index);
+
+    final startWindow = due.subtract(const Duration(days: _kSlidingWindowDays));
+    final now = DateTime.now();
+    final start = now.isAfter(startWindow)
+        ? DateTime(now.year, now.month, now.day, hour, minute)
+        : DateTime(
+            startWindow.year,
+            startWindow.month,
+            startWindow.day,
+            hour,
+            minute,
+          );
+
+    int dayIndex = 0;
+    for (
+      DateTime d = start;
+      !d.isAfter(due);
+      d = d.add(const Duration(days: 1))
+    ) {
+      final daysLeft = DateTime(
+        due.year,
+        due.month,
+        due.day,
+      ).difference(DateTime(d.year, d.month, d.day)).inDays;
+      String whenLabel;
+      if (daysLeft > 1) {
+        whenLabel = '$daysLeft days left';
+      } else if (daysLeft == 1) {
+        whenLabel = 'Tomorrow';
+      } else {
+        whenLabel = 'Today';
+      }
+      final title = 'Bill due: $name';
+      final body =
+          '${NumberFormat.currency(symbol: '₱', decimalDigits: 2).format(amount)} • $whenLabel • due $dateStr $timeStr';
+      for (int slot = 0; slot < dailySlots.length; slot++) {
+        final slotHour = dailySlots[slot];
+        final dt = DateTime(d.year, d.month, d.day, slotHour, 0);
+        final id = base + (dayIndex * dailySlots.length) + slot;
+        entries.add({
+          'id': id,
+          'title': title,
+          'body': body,
+          'dt': dt.toIso8601String(),
+          'payload': billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
+        });
+      }
+      dayIndex++;
+    }
+
+    // overdue window
+    final overdueStart = DateTime(
+      due.year,
+      due.month,
+      due.day,
+    ).add(const Duration(days: 1));
+    final overdueEnd = DateTime(
+      due.year,
+      due.month,
+      due.day,
+    ).add(const Duration(days: _kSlidingWindowDays));
+    int overdueIndex = 0;
+    for (
+      DateTime d = overdueStart;
+      !d.isAfter(overdueEnd);
+      d = d.add(const Duration(days: 1))
+    ) {
+      final daysOver = DateTime(
+        d.year,
+        d.month,
+        d.day,
+      ).difference(DateTime(due.year, due.month, due.day)).inDays;
+      final title = 'Overdue: $name';
+      final body =
+          '${NumberFormat.currency(symbol: '₱', decimalDigits: 2).format(amount)} • $daysOver day${daysOver == 1 ? '' : 's'} overdue • due $dateStr $timeStr';
+      for (int slot = 0; slot < dailySlots.length; slot++) {
+        final slotHour = dailySlots[slot];
+        final dt = DateTime(d.year, d.month, d.day, slotHour, 0);
+        final id = base + 600 + (overdueIndex * dailySlots.length) + slot;
+        entries.add({
+          'id': id,
+          'title': title,
+          'body': body,
+          'dt': dt.toIso8601String(),
+          'payload': billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
+        });
+      }
+      overdueIndex++;
+    }
+
+    // final due-time if dailySlots empty
+    if (dailySlots.isEmpty) {
+      final dueClamped = DateTime(
+        due.year,
+        due.month,
+        due.day,
+        due.hour.clamp(9, 21),
+        0,
+      );
+      entries.add({
+        'id': _notifIdFromIndex(index) + 999,
+        'title': 'Bill due: $name',
+        'body':
+            '${NumberFormat.currency(symbol: '₱', decimalDigits: 2).format(amount)} due on $dateStr at $timeStr',
+        'dt': dueClamped.toIso8601String(),
+        'payload': billId.isNotEmpty ? 'bill:$billId' : 'bill:$name',
+      });
+    }
+
+    return entries;
   }
 
   static RepeatIntervalMode _parseRepeat(String s) {
@@ -789,7 +1894,7 @@ class _BillEditPageState extends State<_BillEditPage> {
   late TextEditingController _note;
   String _repeat = 'None';
   bool _enabled = true;
-  int _remindersPerDay = 8; // default 8 per day
+  int _remindersPerDay = 1; // default 1 per day
 
   @override
   void initState() {
@@ -811,8 +1916,8 @@ class _BillEditPageState extends State<_BillEditPage> {
     _enabled = widget.initial?['Enabled'] ?? true;
     _note = TextEditingController(text: widget.initial?['Note'] ?? '');
     _remindersPerDay = (widget.initial?['RemindersPerDay'] is num)
-        ? (widget.initial!['RemindersPerDay'] as num).clamp(0, 8).toInt()
-        : 8;
+        ? (widget.initial!['RemindersPerDay'] as num).clamp(0, 1).toInt()
+        : 1;
   }
 
   @override
@@ -1022,14 +2127,14 @@ class _BillEditPageState extends State<_BillEditPage> {
                           prefixIcon: Icon(Icons.notifications_active_outlined),
                         ),
                         items: List.generate(
-                          9,
+                          2,
                           (i) => DropdownMenuItem(
                             value: i,
                             child: Text(i == 0 ? 'Off (0)' : '$i per day'),
                           ),
                         ),
                         onChanged: (v) => setState(
-                          () => _remindersPerDay = (v ?? 8).clamp(0, 8),
+                          () => _remindersPerDay = (v ?? 1).clamp(0, 1),
                         ),
                       ),
                     ),

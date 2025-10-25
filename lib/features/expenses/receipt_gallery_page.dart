@@ -223,8 +223,9 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
     try {
       final type = payload['type'] as String?;
       final rowIndex = payload['rowIndex'] as int?;
-      if (rowIndex == null || rowIndex < 0 || rowIndex >= widget.rows.length)
+      if (rowIndex == null || rowIndex < 0 || rowIndex >= widget.rows.length) {
         return;
+      }
       final r = widget.rows[rowIndex];
       final galleryIndex =
           (payload['galleryIndex'] as int?) ??
@@ -593,8 +594,9 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
                         FileImage(File(path)),
                       );
                     } catch (_) {}
-                    if (mounted)
+                    if (mounted) {
                       setState(() => _images.add(_ImgSrc.file(path)));
+                    }
                   }
                 }
               } catch (e) {
@@ -625,7 +627,7 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
         try {
           if (e is File) {
             final name = p.basename(e.path);
-            if (name == uid || name.startsWith('$uid') || name.contains(uid)) {
+            if (name == uid || name.startsWith(uid) || name.contains(uid)) {
               return e.path;
             }
           }
@@ -744,7 +746,9 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
         );
       } else {
         final entries = <String>[];
-        await for (final e in base.list(recursive: true)) entries.add(e.path);
+        await for (final e in base.list(recursive: true)) {
+          entries.add(e.path);
+        }
         debugPrint(
           'receipt debug: receipts dir entries (${entries.length}): $entries',
         );
@@ -761,7 +765,9 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
           debugPrint(
             'receipt debug: receipts_debug.log tail (${tail.length} lines):',
           );
-          for (final l in tail) debugPrint('receipt debug: $l');
+          for (final l in tail) {
+            debugPrint('receipt debug: $l');
+          }
         } else {
           debugPrint(
             'receipt debug: receipts_debug.log not found at ${debugFile.path}',
@@ -850,10 +856,11 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
       }
 
       if (bytes == null) {
-        if (mounted)
+        if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('No image bytes available to save')),
           );
+        }
         return;
       }
       // Present location choices to the user: Pictures (Gallery), Downloads, Choose folder
@@ -906,10 +913,11 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
             },
           );
           if (savedUri != null && savedUri.isNotEmpty) {
-            if (mounted)
+            if (mounted) {
               ScaffoldMessenger.of(
                 context,
               ).showSnackBar(SnackBar(content: Text('Saved to $savedUri')));
+            }
             return;
           }
         } catch (e) {
@@ -927,7 +935,7 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
           if (Platform.isAndroid && (await _needsLegacyStoragePermission())) {
             final ok = await _requestLegacyStoragePermission();
             if (!ok) {
-              if (mounted)
+              if (mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
                     content: Text(
@@ -935,16 +943,18 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
                     ),
                   ),
                 );
+              }
               return;
             }
           }
           final dst = File('$dir/$filename');
           await dst.create(recursive: true);
           await dst.writeAsBytes(bytes);
-          if (mounted)
+          if (mounted) {
             ScaffoldMessenger.of(
               context,
             ).showSnackBar(SnackBar(content: Text('Saved to ${dst.path}')));
+          }
           return;
         } catch (e) {
           debugPrint('receipt gallery: choose folder save failed: $e');
@@ -955,28 +965,31 @@ class _ReceiptGalleryPageState extends State<ReceiptGalleryPage> {
       if (Platform.isAndroid && (await _needsLegacyStoragePermission())) {
         final ok = await _requestLegacyStoragePermission();
         if (!ok) {
-          if (mounted)
+          if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text('Storage permission required to save file'),
               ),
             );
+          }
           return;
         }
       }
-      final dst = File('${targetDirPath}/${filename}');
+      final dst = File('$targetDirPath/$filename');
       await dst.create(recursive: true);
       await dst.writeAsBytes(bytes);
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('Saved to ${dst.path}')));
+      }
       return;
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('Download failed: $e')));
+      }
     }
   }
 

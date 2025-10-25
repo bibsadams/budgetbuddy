@@ -35,8 +35,9 @@ class InboxService {
             for (final change in qs.docChanges) {
               // Handle both added and modified to cover serverTimestamp updates
               if (change.type != DocumentChangeType.added &&
-                  change.type != DocumentChangeType.modified)
+                  change.type != DocumentChangeType.modified) {
                 continue;
+              }
               final data = change.doc.data() ?? {};
               final title = (data['title'] as String?) ?? 'Notification';
               final body = (data['body'] as String?) ?? '';

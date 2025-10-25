@@ -1025,6 +1025,80 @@ class _MainTabsPageState extends State<MainTabsPage> {
         tableData['Bills'] = remoteRows;
       });
       _saveLocalOnly();
+
+      // If user requested a forced reschedule on next app launch, perform it once.
+      try {
+        final flag = box.get('resched_all_bills_next_launch') == true;
+        if (flag && mounted) {
+          final rows = List<Map<String, dynamic>>.from(remoteRows);
+          // ignore: use_build_context_synchronously
+          final count = await rescheduleAllBills(rows);
+          await box.put('resched_all_bills_next_launch', false);
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Rescheduled bills — $count scheduled notifications',
+                ),
+              ),
+            );
+          }
+        }
+        // Auto-reschedule on fresh installs/first run: if there are no pending
+        // scheduled notifications (e.g. after reinstall), perform a one-time
+        // reschedule for this account so users don't have to click the menu.
+        try {
+          final autoKey = 'auto_rescheduled_${widget.accountId}';
+          final didAuto = box.get(autoKey) == true;
+          if (!didAuto) {
+            try {
+              final pending = await NotificationService().pendingRequests();
+              // Compute a conservative expected notifications count from remoteRows
+              int expected = 0;
+              for (final r in remoteRows) {
+                try {
+                  final enabled = r['Enabled'] == true;
+                  if (!enabled) continue;
+                  final dateStr = (r['Due Date'] ?? '') as String;
+                  if (dateStr.isEmpty) continue;
+                  final parts = dateStr.split('-');
+                  if (parts.length != 3) continue;
+                  final year = int.tryParse(parts[0]) ?? DateTime.now().year;
+                  final month = int.tryParse(parts[1]) ?? DateTime.now().month;
+                  final day = int.tryParse(parts[2]) ?? DateTime.now().day;
+                  final due = DateTime(year, month, day);
+                  // Use the same conservative sliding-window and per-day limits
+                  // as the Bills scheduler (3 days pre/post due, max 2/day).
+                  final startWindow = due.subtract(const Duration(days: 3));
+                  final endWindow = due.add(const Duration(days: 3));
+                  final windowLen =
+                      endWindow.difference(startWindow).inDays + 1;
+                  final remindersPerDay = (r['RemindersPerDay'] is num)
+                      ? (r['RemindersPerDay'] as num).clamp(0, 1).toInt()
+                      : 1;
+                  expected += windowLen * remindersPerDay;
+                } catch (_) {}
+              }
+              final actual = pending.length;
+              final threshold = 0.6; // if actual < 60% of expected, reschedule
+              if (expected == 0 || actual < (expected * threshold).floor()) {
+                final rows = List<Map<String, dynamic>>.from(remoteRows);
+                final count = await rescheduleAllBills(rows);
+                await box.put(autoKey, true);
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        'Auto-rescheduled bills — $count scheduled notifications',
+                      ),
+                    ),
+                  );
+                }
+              }
+            } catch (_) {}
+          }
+        } catch (_) {}
+      } catch (_) {}
     });
     _meta$!.listen((meta) {
       // Overlay amount-based legacy values
@@ -2632,9 +2706,7 @@ class _MainTabsPageState extends State<MainTabsPage> {
     Map<String, String> aliases = {};
     try {
       final uid = user?.uid;
-      final aliasesKey = uid != null
-          ? 'accountAliases_${uid}'
-          : 'accountAliases';
+      final aliasesKey = uid != null ? 'accountAliases_$uid' : 'accountAliases';
       final alUser = box.get(aliasesKey);
       if (alUser is Map && alUser.isNotEmpty) {
         aliases = Map<String, String>.from(
@@ -3613,10 +3685,9 @@ class _MainTabsPageState extends State<MainTabsPage> {
         !hasMultiBytes &&
         (((item['LocalReceiptPath'] ?? '') as String).isEmpty) &&
         (((item['ReceiptUrl'] ?? '') as String).isEmpty) &&
-        (!(item['ReceiptUrls'] is List) ||
+        (item['ReceiptUrls'] is! List ||
             (item['ReceiptUrls'] as List).isEmpty) &&
-        (!(item['ReceiptUids'] is List) ||
-            (item['ReceiptUids'] as List).isEmpty);
+        (item['ReceiptUids'] is! List || (item['ReceiptUids'] as List).isEmpty);
 
     if (removedAll) {
       setState(() {
@@ -4092,6 +4163,46 @@ class _MainTabsPageState extends State<MainTabsPage> {
             } catch (e) {
               _showCloudWarning(e);
             }
+            // Trigger a safe, throttled auto-reschedule so users don't need to
+            // press any debug buttons. We run this in background and respect
+            // a short throttle window to avoid repeated bulk operations.
+            try {
+              final lastKey = 'resched_last_auto_${widget.accountId}';
+              final lastMs = (box.get(lastKey) as int?) ?? 0;
+              final nowMs = DateTime.now().millisecondsSinceEpoch;
+              const throttleMs = 2 * 60 * 1000; // 2 minutes
+              if (nowMs - lastMs > throttleMs) {
+                // ignore: avoid_print
+                if (kDebugMode)
+                  print(
+                    '[ReschedDebug] auto-reschedule triggered after bill save',
+                  );
+                // Run reschedule in background so UI isn't blocked
+                Future(() async {
+                  try {
+                    final scheduled = await rescheduleAllBills(
+                      List<Map<String, dynamic>>.from(newRows),
+                    );
+                    await box.put(lastKey, nowMs);
+                    // ignore: avoid_print
+                    if (kDebugMode)
+                      print(
+                        '[ReschedDebug] auto-reschedule completed scheduled=$scheduled',
+                      );
+                  } catch (e) {
+                    // ignore: avoid_print
+                    if (kDebugMode)
+                      print('[ReschedDebug][ERROR] auto-reschedule failed: $e');
+                  }
+                });
+              } else {
+                // ignore: avoid_print
+                if (kDebugMode)
+                  print(
+                    '[ReschedDebug] auto-reschedule skipped due to throttle lastMs=$lastMs nowMs=$nowMs',
+                  );
+              }
+            } catch (_) {}
           }
         });
         setState(() {
@@ -4140,8 +4251,9 @@ class _MainTabsPageState extends State<MainTabsPage> {
                 (item['ReceiptBytes'] as List).isNotEmpty;
             if (!hasSingle && !hasMulti) continue;
             String id = (item['id'] as String?) ?? '';
-            if (id.isEmpty)
+            if (id.isEmpty) {
               id = 'local_${DateTime.now().millisecondsSinceEpoch}';
+            }
             final lrs = LocalReceiptService();
             String? firstPath;
             final uids = <String>[];

@@ -33,11 +33,12 @@ class CustomTabRecordDetailsPage extends StatelessWidget {
     // Multi bytes
     if (r['ReceiptBytes'] is List && (r['ReceiptBytes'] as List).isNotEmpty) {
       for (final b in (r['ReceiptBytes'] as List)) {
-        if (b is Uint8List)
+        if (b is Uint8List) {
           rows.add({
             'ReceiptBytes': [b],
             'id': r['id'],
           });
+        }
       }
     } else if (r['Receipt'] is Uint8List) {
       rows.add({'Receipt': r['Receipt'], 'id': r['id']});

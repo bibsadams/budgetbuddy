@@ -24,7 +24,8 @@ class _HomeTabsPageState extends State<HomeTabsPage> {
   Map<String, List<String>> billReminders =
       {}; // For Bills tab: [Due Date, Description]
   final Map<String, Color> _categoryColors = {}; // ← Add this line
-  Timer? _billCheckTimer;
+  Timer?
+  _billCheckTimer; // deprecated: bill checks now handled by Bills scheduling
 
   void initializeNotifications() async {
     const AndroidInitializationSettings initializationSettingsAndroid =
@@ -69,37 +70,8 @@ class _HomeTabsPageState extends State<HomeTabsPage> {
   }
 
   void checkBillDueNotifications() async {
-    final today = DateTime.now();
-    final rows = tableData['Bills'] ?? [];
-
-    print("Checking for due bills...");
-
-    for (var row in rows) {
-      final dueDateStr = row['Due Date'];
-      if (dueDateStr == null || dueDateStr.isEmpty) continue;
-
-      final dueDate = DateTime.tryParse(dueDateStr);
-      if (dueDate == null) continue;
-
-      // If today is 1 day before or same day as due date or overdue
-      final daysUntilDue = dueDate.difference(today).inDays;
-      if (daysUntilDue <= 7) {
-        await flutterLocalNotificationsPlugin.show(
-          dueDate.hashCode, // unique ID
-          'Bill Due Soon',
-          '${row['Name']} is due on ${row['Due Date']}',
-          const NotificationDetails(
-            android: AndroidNotificationDetails(
-              'bill_reminder_channel',
-              'Bill Reminders',
-              channelDescription: 'Notification for due bills',
-              importance: Importance.high,
-              priority: Priority.high,
-            ),
-          ),
-        );
-      }
-    }
+    // Deprecated: Bills scheduling is handled in features/bills/bills_tab.dart
+    // Intentionally no-op to avoid duplicate notifications.
   }
 
   // void checkExpenseThresholdNotification() async {
@@ -192,12 +164,8 @@ class _HomeTabsPageState extends State<HomeTabsPage> {
     // Initialize notifications
     initializeNotifications();
 
-    // Check bills and show notifications if due
-    checkBillDueNotifications(); // Run immediately on launch
-    _billCheckTimer = Timer.periodic(
-      const Duration(minutes: 3),
-      (_) => checkBillDueNotifications(),
-    );
+    // Legacy periodic checks disabled; scheduling is centralized.
+    // _billCheckTimer intentionally not started.
     checkExpenseThresholdNotification();
   }
 
@@ -288,11 +256,12 @@ class _HomeTabsPageState extends State<HomeTabsPage> {
                           final prev = existing[id]!;
                           final prevPath = (prev['LocalReceiptPath'] ?? '')
                               .toString();
-                          if (prevPath.isNotEmpty)
+                          if (prevPath.isNotEmpty) {
                             m['LocalReceiptPath'] = prevPath;
+                          }
                         }
                         if ((m['ReceiptUids'] == null ||
-                                !(m['ReceiptUids'] is List) ||
+                                m['ReceiptUids'] is! List ||
                                 (m['ReceiptUids'] as List).isEmpty) &&
                             existing.containsKey(id)) {
                           final prev = existing[id]!;

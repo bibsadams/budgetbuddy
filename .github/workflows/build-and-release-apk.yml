@@ -1,0 +1,71 @@
+name: Build and release APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag name to use for the GitHub Release (defaults to apk-<run_id>)'
+        required: false
+
+jobs:
+  build-and-release:
+    name: Build APK and create Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Cache pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: ${{ runner.os }}-pub-${{ hashFiles('**/pubspec.yaml') }}
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build release APK
+        run: flutter build apk --release --no-shrink
+
+      - name: Create GitHub Release
+        id: create_release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.event.inputs.tag || format('apk-{0}', github.run_id) }}
+          release_name: ${{ github.event.inputs.tag || format('APK build {0}', github.run_id) }}
+          draft: false
+          prerelease: false
+
+      - name: Upload APK to Release
+        id: upload_apk
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ steps.create_release.outputs.upload_url }}
+          asset_path: build/app/outputs/flutter-apk/app-release.apk
+          asset_name: app-release-${{ github.run_id }}.apk
+          asset_content_type: application/vnd.android.package-archive
+
+      - name: Print download URL
+        run: |
+          TAG=${{ github.event.inputs.tag || format('apk-{0}', github.run_id) }}
+          REPO=${{ github.repository }}
+          NAME=app-release-${{ github.run_id }}.apk
+          echo "Release: https://github.com/$REPO/releases/tag/$TAG"
+          echo "APK asset: https://github.com/$REPO/releases/download/$TAG/$NAME"

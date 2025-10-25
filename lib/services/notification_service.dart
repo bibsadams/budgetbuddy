@@ -4,7 +4,7 @@ import 'package:timezone/timezone.dart' as tz;
 import 'package:timezone/data/latest_all.dart' as tzdata;
 import 'package:flutter_timezone/flutter_timezone.dart';
 
-enum RepeatIntervalMode { none, weekly, monthly, yearly }
+enum RepeatIntervalMode { none, daily, weekly, monthly, yearly }
 
 class NotificationService {
   NotificationService._internal();
@@ -71,7 +71,39 @@ class NotificationService {
   }
 
   Future<void> cancel(int id) async {
-    await _plugin.cancel(id);
+    try {
+      // ignore: avoid_print
+      print('[Notif] cancel id=$id');
+      await _plugin.cancel(id);
+    } catch (e) {
+      // ignore: avoid_print
+      print('[Notif][ERROR] cancel id=$id error=$e');
+    }
+  }
+
+  Future<void> cancelAll() async {
+    try {
+      await init();
+      // ignore: avoid_print
+      print('[Notif] cancelAll invoked');
+      await _plugin.cancelAll();
+      // ignore: avoid_print
+      print('[Notif] cancelAll completed');
+    } catch (e) {
+      // ignore: avoid_print
+      print('[Notif][ERROR] cancelAll error=$e');
+    }
+  }
+
+  /// Returns the list of pending scheduled notifications as reported by the
+  /// platform plugin. Useful for debugging and verification.
+  Future<List<PendingNotificationRequest>> pendingRequests() async {
+    await init();
+    try {
+      return await _plugin.pendingNotificationRequests();
+    } catch (_) {
+      return <PendingNotificationRequest>[];
+    }
   }
 
   Future<void> showNow(
@@ -80,6 +112,10 @@ class NotificationService {
     required String body,
   }) async {
     await init();
+    // Debug print to help confirm showNow was invoked from the app/logs
+    // ignore: avoid_print
+    print('[Notif] showNow id=$id title=$title');
+
     const androidDetails = AndroidNotificationDetails(
       'general_channel',
       'General',
@@ -124,58 +160,115 @@ class NotificationService {
     try {
       switch (repeat) {
         case RepeatIntervalMode.none:
+          // Debug: basic one-shot
+          // ignore: avoid_print
+          print('[Notif] schedule id=$id one-shot at ${tzTime.toString()}');
           await _plugin.zonedSchedule(
             id,
             title,
             body,
             tzTime,
             details,
-            androidScheduleMode: AndroidScheduleMode.exact,
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
             matchDateTimeComponents: null,
             payload: payload,
           );
           break;
-        case RepeatIntervalMode.weekly:
+        case RepeatIntervalMode.daily:
+          final t = _nextDaily(tzTime);
+          // ignore: avoid_print
+          print('[Notif] schedule id=$id daily at ${t.toString()}');
           await _plugin.zonedSchedule(
             id,
             title,
             body,
-            _nextWeekly(tzTime),
+            t,
             details,
-            androidScheduleMode: AndroidScheduleMode.exact,
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+            matchDateTimeComponents: DateTimeComponents.time,
+            payload: payload,
+          );
+          break;
+        case RepeatIntervalMode.weekly:
+          final t = _nextWeekly(tzTime);
+          // ignore: avoid_print
+          print('[Notif] schedule id=$id weekly at ${t.toString()}');
+          await _plugin.zonedSchedule(
+            id,
+            title,
+            body,
+            t,
+            details,
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
             matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
             payload: payload,
           );
           break;
         case RepeatIntervalMode.monthly:
+          final t = _nextMonthly(tzTime);
+          // ignore: avoid_print
+          print('[Notif] schedule id=$id monthly at ${t.toString()}');
           await _plugin.zonedSchedule(
             id,
             title,
             body,
-            _nextMonthly(tzTime),
+            t,
             details,
-            androidScheduleMode: AndroidScheduleMode.exact,
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
             matchDateTimeComponents: DateTimeComponents.dayOfMonthAndTime,
             payload: payload,
           );
           break;
         case RepeatIntervalMode.yearly:
+          final t = _nextYearly(tzTime);
+          // ignore: avoid_print
+          print('[Notif] schedule id=$id yearly at ${t.toString()}');
           await _plugin.zonedSchedule(
             id,
             title,
             body,
-            _nextYearly(tzTime),
+            t,
             details,
-            androidScheduleMode: AndroidScheduleMode.exact,
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
             matchDateTimeComponents: DateTimeComponents.dateAndTime,
             payload: payload,
           );
           break;
       }
     } catch (e) {
-      // Fallback: if scheduling failed, fire an immediate notification so the user still gets alerted
-      await showNow(id, title: title, body: body);
+      // Log scheduling errors to help diagnose missing notifications.
+      // ignore: avoid_print
+      print('[Notif][ERROR] Failed to schedule id=$id: $e');
     }
+  }
+
+  tz.TZDateTime _nextDaily(tz.TZDateTime dt) {
+    // Respect the provided date (dt) as the earliest start.
+    // If dt is in the future, use it; otherwise schedule today at the same time
+    // and if that's already passed, schedule tomorrow.
+    final now = tz.TZDateTime.now(tz.local);
+    var scheduled = tz.TZDateTime(
+      tz.local,
+      dt.year,
+      dt.month,
+      dt.day,
+      dt.hour,
+      dt.minute,
+    );
+    if (scheduled.isBefore(now)) {
+      scheduled = tz.TZDateTime(
+        tz.local,
+        now.year,
+        now.month,
+        now.day,
+        dt.hour,
+        dt.minute,
+      );
+      if (scheduled.isBefore(now)) {
+        scheduled = scheduled.add(const Duration(days: 1));
+      }
+    }
+    return scheduled;
   }
 
   tz.TZDateTime _nextWeekly(tz.TZDateTime dt) {

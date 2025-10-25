@@ -6,6 +6,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:share_plus/share_plus.dart';
@@ -17,6 +18,7 @@ import 'services/auth_service.dart';
 import 'services/firebase_service.dart';
 import 'services/shared_account_repository.dart';
 import 'services/notification_service.dart';
+import 'features/bills/bills_tab.dart';
 import 'services/push_messaging_service.dart';
 import 'services/inbox_service.dart';
 import 'services/join_request_watcher.dart';
@@ -30,6 +32,13 @@ void main() async {
   await Hive.openBox('budgetBox');
   // Prepare local notifications (channels, permissions)
   await NotificationService().init();
+  // Refill any persisted future plans (schedule upcoming window) after notification init
+  try {
+    await refillScheduledFromPersistedPlans();
+  } catch (e) {
+    // ignore: avoid_print
+    if (kDebugMode) print('[ReschedDebug][ERROR] refill on launch failed: $e');
+  }
   // Register background handler for FCM (must be a top-level or static function)
   FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
   runApp(const MyApp());
@@ -41,7 +50,7 @@ class MyApp extends StatefulWidget {
   State<MyApp> createState() => _MyAppState();
 }
 
-class _MyAppState extends State<MyApp> {
+class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
   bool isSignedIn = FirebaseAuth.instance.currentUser != null;
   String? accountId;
@@ -1406,8 +1415,9 @@ class _MyAppState extends State<MyApp> {
                 ? 'linkedAccounts_$uid2'
                 : 'linkedAccounts';
             await box2.put(linkedKey2, list);
-            if (mounted)
+            if (mounted) {
               setState(() => linkedAccounts = List<String>.from(list));
+            }
           },
         ),
         transitionDuration: Duration.zero,
@@ -1422,6 +1432,8 @@ class _MyAppState extends State<MyApp> {
     super.initState();
     _lastUid = FirebaseAuth.instance.currentUser?.uid;
     _bootstrapFromLocal();
+    // Observe app lifecycle to perform refill on resume
+    WidgetsBinding.instance.addObserver(this);
     // React to sign-in/sign-out
     _authSub = FirebaseAuth.instance.authStateChanges();
     _authSub.listen((user) async {
@@ -1458,6 +1470,44 @@ class _MyAppState extends State<MyApp> {
         }
       }
     });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed) {
+      // Run refill in background; throttle calls to avoid frequent runs
+      Future.microtask(() async {
+        try {
+          final box = await Hive.openBox('budgetBox');
+          final lastStr = box.get('resched_last_refill') as String?;
+          final now = DateTime.now();
+          if (lastStr != null) {
+            try {
+              final last = DateTime.parse(lastStr);
+              if (now.difference(last) < const Duration(minutes: 2)) {
+                // ignore: avoid_print
+                print('[ReschedDebug] refill-on-resume skipped (throttle)');
+                return;
+              }
+            } catch (_) {}
+          }
+          // ignore: avoid_print
+          print('[ReschedDebug] refill-on-resume triggered');
+          await refillScheduledFromPersistedPlans();
+          await box.put('resched_last_refill', now.toIso8601String());
+        } catch (e) {
+          // ignore: avoid_print
+          print('[ReschedDebug][ERROR] refill-on-resume failed: $e');
+        }
+      });
+    }
   }
 
   Future<void> _bootstrapFromLocal() async {
@@ -1542,8 +1592,9 @@ class _MyAppState extends State<MyApp> {
                     ? 'linkedAccounts_$uid'
                     : 'linkedAccounts';
                 await box.put(linkedKey, list);
-                if (mounted)
+                if (mounted) {
                   setState(() => linkedAccounts = List<String>.from(list));
+                }
               },
             )
           : LoginPage(onSignIn: _afterSignIn),

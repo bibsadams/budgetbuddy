@@ -39,7 +39,7 @@ class _CustomTabPageHostState extends State<CustomTabPageHost> {
 
   // OR-like UI state
   // Removed summary persistence; Hive box not needed here.
-  String _period = 'all';
+  final String _period = 'all';
   String _sort = 'Date (newest)';
   bool _searchExpanded = false;
   final TextEditingController _searchCtrl = TextEditingController();

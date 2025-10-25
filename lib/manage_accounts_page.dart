@@ -150,8 +150,9 @@ class _ManageAccountsPageState extends State<ManageAccountsPage> {
                 setState(() {
                   userAccounts = list;
                   accounts.removeWhere((e) => e == p);
-                  if (active == p)
+                  if (active == p) {
                     active = accounts.isNotEmpty ? accounts.first : null;
+                  }
                 });
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(

@@ -110,7 +110,7 @@ class _HomeTabState extends State<HomeTab> {
       return null;
     }
 
-    DateTime _nextOccurrence(DateTime base, String repeat, DateTime start) {
+    DateTime nextOccurrence(DateTime base, String repeat, DateTime start) {
       // Return the first occurrence on or after 'start'
       DateTime d = DateTime(base.year, base.month, base.day);
       if (repeat == 'Weekly' || repeat.toLowerCase() == 'weekly') {
@@ -139,7 +139,7 @@ class _HomeTabState extends State<HomeTab> {
       final dt = parseDateFlexible(ds);
       if (dt == null) return false;
       final repeat = (row['Repeat'] ?? 'None').toString();
-      final next = _nextOccurrence(dt, repeat, today);
+      final next = nextOccurrence(dt, repeat, today);
       final d0 = DateTime(next.year, next.month, next.day);
       final diff = d0.difference(today).inDays;
       return diff >= 0 && diff <= 7;
